@@ -692,6 +692,57 @@ if configure_hostname; then exit 9; fi
         self.assertEqual(hosts.read_text(), '127.0.1.1 old-host\n')
         self.assertNotIn('OK 主机名设为', output)
 
+    def test_hostname_retry_repairs_hosts_after_hostnamectl_succeeded(self):
+        hosts = self.root / 'etc/hosts'
+        hosts.write_text('127.0.1.1 old-host service-alias # keep\n127.0.1.10 other\n')
+        output = self.run_shell(['configure_hostname'], r'''
+non_interactive=true NEW_HOSTNAME=new-host
+printf 'old-host\n' > "$ROOT/hostname"
+hostname() { cat "$ROOT/hostname"; }
+hostnamectl() {
+    [[ "$*" = 'set-hostname new-host' ]] || return 99
+    printf 'new-host\n' > "$ROOT/hostname"
+    printf 'hostnamectl\n' >> "$ROOT/calls"
+}
+sed() { printf 'hosts write attempted\n' >> "$ROOT/calls"; return 7; }
+if configure_hostname; then exit 9; fi
+[[ $(< "$ROOT/hostname") = new-host ]]
+grep -Fx '127.0.1.1 old-host service-alias # keep' "$ROOT/etc/hosts"
+unset -f sed
+configure_hostname
+sed() { printf 'unexpected hosts rewrite\n' >> "$ROOT/calls"; return 7; }
+configure_hostname
+''')
+        self.assertEqual(hosts.read_text(), '127.0.1.1\tnew-host service-alias # keep\n127.0.1.10 other\n')
+        self.assertEqual((self.root / 'calls').read_text().splitlines(),
+                         ['hostnamectl', 'hosts write attempted', 'hostnamectl', 'hostnamectl'])
+        self.assertEqual(output.count('OK 主机名设为: new-host'), 2)
+
+    def test_hostname_repeat_preserves_current_fqdn_mapping(self):
+        hosts = self.root / 'etc/hosts'
+        original = b'127.0.1.1 new-host.example new-host # keep\n'
+        hosts.write_bytes(original)
+        self.run_shell(['configure_hostname'], r'''
+non_interactive=true NEW_HOSTNAME=new-host
+hostname() { printf 'new-host\n'; }
+hostnamectl() { [[ "$*" = 'set-hostname new-host' ]]; }
+sed() { return 99; }
+configure_hostname
+''')
+        self.assertEqual(hosts.read_bytes(), original)
+
+    def test_hostname_updates_only_stale_rows(self):
+        hosts = self.root / 'etc/hosts'
+        current = ' 127.0.1.1\tnew-host.example new-host # keep FQDN\n127.0.1.1  new-host#keep exact\n'
+        hosts.write_text(current + '127.0.1.1 old-host another-alias # keep alias\n')
+        self.run_shell(['configure_hostname'], r'''
+non_interactive=true NEW_HOSTNAME=new-host
+hostname() { printf 'new-host\n'; }
+hostnamectl() { [[ "$*" = 'set-hostname new-host' ]]; }
+configure_hostname
+''')
+        self.assertEqual(hosts.read_text(), current + '127.0.1.1\tnew-host another-alias # keep alias\n')
+
     def test_dns_default_order_and_help(self):
         path = self.root / 'etc/resolv.conf'
         path.write_text('# local\n')

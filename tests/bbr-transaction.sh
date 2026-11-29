@@ -209,6 +209,24 @@ cmp "$root/original" "$root/etc/sysctl.conf"
 [[ -L "$root/etc/sysctl.d/99-bbr.conf" ]]
 printf 'PASS: masked owned file is rejected even with an earlier alias\n'
 fixture
+mv "$root/etc/sysctl.d/99-bbr.conf" "$root/etc/actual"
+ln -s ../missing/../actual "$root/etc/sysctl.d/99-bbr.conf"
+[[ ! -e "$root/etc/sysctl.d/99-bbr.conf" ]]
+if configure_bbr > "$root/output" 2>&1; then printf 'FAIL: dangling owned file accepted\n' >&2; exit 1; fi
+cmp "$root/owned" "$root/etc/actual"
+cmp "$root/original" "$root/etc/sysctl.conf"
+[[ ! -s "$root/calls" ]]
+printf 'PASS: dangling owned alias does not touch its normalized target\n'
+fixture
+printf 'net.ipv4.tcp_congestion_control=reno\n' > "$root/etc/unlisted"
+command cp "$root/etc/unlisted" "$root/unlisted.expected"
+ln -s ../missing/../unlisted "$root/etc/sysctl.d/01-dangling.conf"
+configure_bbr > "$root/output"
+[[ -L "$root/etc/sysctl.d/01-dangling.conf" && ! -e "$root/etc/sysctl.d/01-dangling.conf" ]]
+cmp "$root/unlisted.expected" "$root/etc/unlisted"
+[[ $(<"$root/cc") = bbr ]]
+printf 'PASS: dangling external alias does not prevent takeover or touch unrelated data\n'
+fixture
 rm "$root/etc/sysctl.d/99-bbr.conf"
 fault=apply
 if configure_bbr > "$root/output" 2>&1; then exit 1; fi

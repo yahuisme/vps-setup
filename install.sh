@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.11.28
+# 版本: v26.11.29
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.11.28"
+SCRIPT_VERSION="v26.11.29"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -339,13 +339,11 @@ install_packages() {
 
 configure_hostname() {
     section_header "2" "主机名配置"
-    local current_hostname
+    local current_hostname final_hostname="" hosts_state new_name
     current_hostname=$(hostname) || return 1
     log "  当前主机名：${current_hostname}${NC}"
-    local final_hostname="$current_hostname"
     if [[ -n "$NEW_HOSTNAME" ]]; then
         if [[ "$NEW_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
-            hostnamectl set-hostname "$NEW_HOSTNAME" >> "$LOG_FILE" 2>&1 || return 1
             final_hostname="$NEW_HOSTNAME"
         fi
     elif [[ "$non_interactive" = false ]]; then
@@ -353,7 +351,6 @@ configure_hostname() {
         if [[ "$REPLY" =~ ^[Yy]$ ]]; then
             read -r -p "新主机名（留空保持当前）: " new_name < /dev/tty || return 1
             if [[ -n "$new_name" && "$new_name" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
-                hostnamectl set-hostname "$new_name" >> "$LOG_FILE" 2>&1 || return 1
                 final_hostname="$new_name"
                 NEW_HOSTNAME="$new_name"
             elif [[ -n "$new_name" ]]; then
@@ -361,13 +358,23 @@ configure_hostname() {
             fi
         fi
     fi
-    if [[ "$final_hostname" != "$current_hostname" ]]; then
-        if grep -qE '^[[:space:]]*127\.0\.1\.1([[:space:]]|$)' /etc/hosts; then
+    if [[ -n "$final_hostname" ]]; then
+        hostnamectl set-hostname "$final_hostname" >> "$LOG_FILE" 2>&1 || return 1
+        # Reconcile hosts even when an earlier run already set the hostname.
+        hosts_state=$(awk -v name="$final_hostname" '
+            /^[[:space:]]*127\.0\.1\.1([[:space:]]|$)/ {
+                sub(/#.*/, ""); found=1
+                if ($2 != name && index($2, name ".") != 1) stale=1
+            }
+            END { print (!found ? "missing" : stale ? "stale" : "current") }
+        ' /etc/hosts) || return 1
+        if [[ "$hosts_state" = stale ]]; then
             sed -i -E "/^[[:space:]]*127\.0\.1\.1([[:space:]]|$)/ {
+                /^[[:space:]]*127\.0\.1\.1[[:space:]]+${final_hostname}([[:space:]#.]|$)/b
                 s/^([[:space:]]*127\.0\.1\.1)[[:space:]]+[^[:space:]#]+/\\1\\t${final_hostname}/; t
                 s/^([[:space:]]*127\.0\.1\.1)/\\1\\t${final_hostname}/
             }" /etc/hosts || return 1
-        else
+        elif [[ "$hosts_state" = missing ]]; then
             append_line_break /etc/hosts || return 1
             printf '%b\n' "127.0.1.1\t${final_hostname}" >> /etc/hosts || return 1
         fi
@@ -448,6 +455,10 @@ configure_bbr() {
         is_kernel_version_ge "4.9" || { result_warn "内核需要 4.9+，未修改 BBR"; return 1; }
         target=bbr
     fi
+    if [[ -L "$config_file" && ! -f "$config_file" ]]; then
+        result_warn "配置符号链接未指向普通文件，未修改：$config_file"
+        return 1
+    fi
     backup=$(mktemp -d "${config_file}.backup.XXXXXX") || return 1
     # Nested helpers share this transaction's local state, including conditional callers.
     bbr_prepare() {
@@ -466,8 +477,6 @@ configure_bbr() {
         done <<< "$keys"
         printf '%s\n' "${runtime[@]}" > "$backup/runtime" || return 1
         config_target=$(readlink -m -- "$config_file") || return 1
-        # Reject an invalid owned symlink even if an earlier alias resolves to it too.
-        [[ ! -L "$config_file" || -f "$config_target" ]] || return 1
         # Include shadowed files too, so removing a higher-priority file cannot revive conflicts.
         for dir in /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d /lib/sysctl.d; do
             for file in "$dir"/*.conf; do
@@ -480,10 +489,12 @@ configure_bbr() {
         files=()
         for file in "${candidates[@]}"; do
             [[ -e "$file" || -L "$file" || "$file" = "$config_file" ]] || continue
+            # A dangling external alias has no assignments; do not normalize it.
+            if [[ -L "$file" && ! -e "$file" ]]; then continue; fi
             resolved=$(readlink -m -- "$file") || return 1
             [[ ! ${seen[$resolved]+yes} ]] || continue
             seen[$resolved]=1
-            # /dev/null masks are not configuration files; other special/dangling targets fail closed.
+            # /dev/null masks are not configuration files; other special targets fail closed.
             [[ "$resolved" != /dev/null ]] || continue
             if [[ -e "$resolved" ]]; then
                 [[ -f "$resolved" ]] || return 1
