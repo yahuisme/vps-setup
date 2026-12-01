@@ -18,4 +18,10 @@
 - `bbr-transaction.sh`：精确键接管、所有 procps 配置目录、symlink 去重、字节保留、重复执行及各阶段故障恢复。
 - `fail2ban-runtime.py`：只读模拟运行期查询，答案来自真实合并配置 dump，不连接 daemon。
 
+`nft-forward.py` 需 root、`nftables`、`iproute2`、`util-linux` 和 `systemd-analyze`。它在断网的独立网络命名空间内验证 TCP/UDP 实际收发、SNAT 范围、重载与失败回滚；配置写入私有 `$TMPDIR`，systemctl 由 mock 代替，不验证真实开机加载：
+
+```bash
+/opt/test-tools/bin/run-bounded-test unshare --net python3 tests/nft-forward.py
+```
+
 这些结果不等于在真实 VPS 上完成初始化，也不证明重启、DHCP 更新、真实防火墙封禁或断电恢复。已匹配源码/依赖身份的通过证据可复用；只补跑变更影响、失败或缺失的检查。
