@@ -16,6 +16,8 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main
 
 ## nftables IPv4 端口转发
 
+版本：`v26.12.02`
+
 独立运行，建议 Debian 11+ 或 Ubuntu 22.04 及更新的 LTS 版本。需 systemd 和 `curl`、`nftables`、`iproute2`，以 **root** 运行：
 
 ```bash
@@ -23,3 +25,5 @@ curl -fsSLo nft-forward.sh https://raw.githubusercontent.com/yahuisme/vps-setup/
 ```
 
 启用 IPv4 转发，默认转发 TCP 和 UDP，规则开机自动加载。云公网 NAT 下填 VPS 网卡上的 IPv4；入口端口和 `FORWARD` 流量需自行放行。管理命令见 `bash nft-forward.sh --help`。
+
+防火墙重载若清除了转发规则，`bash nft-forward.sh list` 会提示；运行 `systemctl start vps-setup-nft-forward.service` 恢复，无需重启主防火墙。

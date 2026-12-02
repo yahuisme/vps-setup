@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
+# 版本: v26.12.02
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
+SCRIPT_VERSION="v26.12.02"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -17,12 +19,14 @@ die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 
 usage() {
     printf '%s\n' \
+        "nftables IPv4 端口转发 $SCRIPT_VERSION" '' \
         '用法（IPv4）：' \
         '  bash nft-forward.sh                                                 交互添加' \
         '  bash nft-forward.sh add 本机IPv4 入口端口 目标IPv4 目标端口 [tcp|udp|both]' \
         '  bash nft-forward.sh list                                            查看保存的规则' \
         '  bash nft-forward.sh remove 本机IPv4 入口端口                         删除规则' \
         '  bash nft-forward.sh --help' \
+        '  bash nft-forward.sh --version' \
         '默认转发 TCP 和 UDP；相同本机地址及端口的 add 会更新原规则。'
 }
 
@@ -96,19 +100,51 @@ render_rules() {
     printf '%s\n' '    }' '}'
 }
 
+check_port() {
+    local options=$1 protocol=$2 endpoint=$3 conflict=$4 filter=$5 matches address
+    matches=$(ss "$options" "$filter") || die "无法检查 $protocol 端口。"
+    [[ -n $matches ]] || return 0
+    while read -r _ _ _ address _; do
+        # ss renders the IPv6 wildcard as [::] only for IPv6-only sockets;
+        # the dual-stack wildcard is *, based on INET_DIAG_SKV6ONLY.
+        case $address in
+            '[::]:'*|'[::]%'*:*) ;;
+            *) die "$protocol $endpoint $conflict；请选择空闲入口端口。" ;;
+        esac
+    done <<< "$matches"
+}
+
 check_endpoints() {
-    local src=$1 port=$2 dst=$3 proto=$4 found
+    local src=$1 port=$2 dst=$3 proto=$4 found filter
     found=$(ip -4 -o address show to "$src/32") || die '无法查询本机地址。'
     [[ -n $found ]] || die "$src 未配置在本机；云公网 NAT 请填写 VPS 网卡上的 IPv4。"
     found=$(ip -4 -o address show to "$dst/32") || die '无法查询目标地址。'
     [[ -z $found ]] || die '目标必须是另一台主机，而不是本机地址。'
+    filter="sport = :$port and ( src = $src or src = 0.0.0.0 or src = [::ffff:$src] or src = [::ffff:0.0.0.0] or src = [::] )"
     if [[ $proto != udp ]]; then
-        found=$(ss -Hltn "sport = :$port") || die '无法检查 TCP 监听端口。'
-        [[ -z $found ]] || die "TCP $port 已有本机监听；请选择空闲入口端口。"
+        check_port -Hltn TCP "$src:$port" '已有本机监听' "$filter"
     fi
     if [[ $proto != tcp ]]; then
-        found=$(ss -Haun "sport = :$port") || die '无法检查 UDP 端口。'
-        [[ -z $found ]] || die "UDP $port 已被本机使用；请选择空闲入口端口。"
+        check_port -Haun UDP "$src:$port" '已被本机使用' "$filter"
+    fi
+}
+
+has_table() { [[ $'\n'$1$'\n' == *$'\n'"table ip $TABLE"$'\n'* ]]; }
+
+list_rules() {
+    local row src port dst target proto tables
+    if (( ${#rows[@]} == 0 )); then
+        printf '没有保存的规则。\n'
+        return
+    fi
+    for row in "${rows[@]}"; do
+        read -r src port dst target proto <<< "$row"
+        printf '%s:%s -> %s:%s (%s)\n' "$src" "$port" "$dst" "$target" "$proto"
+    done
+    if ! tables=$(nft list tables); then
+        printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
+    elif ! has_table "$tables"; then
+        printf '警告：转发规则已保存但未加载；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
     fi
 }
 
@@ -192,10 +228,11 @@ cleanup() {
 }
 
 main() {
-    local action=${1-} src port dst target proto row tables found=0
+    local action=${1-} src port dst target proto row tables found=0 lock_mode=-x
     local -a kept=()
     case $action in
         -h|--help) [[ $# == 1 ]] || die '用法见 --help。'; usage; return ;;
+        --version) [[ $# == 1 ]] || die '用法见 --help。'; printf '%s\n' "$SCRIPT_VERSION"; return ;;
         '')
             [[ $# == 0 && -t 0 ]] || die '非交互执行请指定命令，见 --help。'
             (( EUID == 0 )) || die '请以 root 运行。'
@@ -216,24 +253,21 @@ main() {
     esac
     (( EUID == 0 )) || die '请以 root 运行。'
     if [[ $action == list ]]; then
-        load_rows
-        if (( ${#rows[@]} == 0 )); then printf '没有保存的规则。\n'; fi
-        for row in "${rows[@]}"; do
-            read -r src port dst target proto <<< "$row"
-            printf '%s:%s -> %s:%s (%s)\n' "$src" "$port" "$dst" "$target" "$proto"
-        done
-        return
+        lock_mode=-s
+    else
+        command -v nft >/dev/null || die '请先安装 nftables。'
+        [[ -d /run/systemd/system ]] || die '需要运行 systemd 的 Debian / Ubuntu。'
     fi
-
-    command -v nft >/dev/null || die '请先安装 nftables。'
-    [[ -d /run/systemd/system ]] || die '需要运行 systemd 的 Debian / Ubuntu。'
     exec 9>> "$LOCK" || die "无法打开锁 $LOCK。"
-    flock -x 9 || die '无法锁定规则配置。'
+    flock "$lock_mode" 9 || die '无法锁定规则配置。'
     load_rows
-    if [[ $action == add ]]; then check_endpoints "$2" "$3" "$4" "${6-both}"; fi
+    case $action in
+        list) list_rules; return ;;
+        add) check_endpoints "$2" "$3" "$4" "${6-both}" ;;
+    esac
     if (( ${#rows[@]} == 0 )); then
         tables=$(nft list tables) || die '无法查询 nftables，请检查内核和权限。'
-        [[ $'\n'$tables$'\n' != *$'\n'"table ip $TABLE"$'\n'* ]] || die "已有同名表 ip $TABLE，但没有本脚本的配置；拒绝覆盖。"
+        ! has_table "$tables" || die "已有同名表 ip $TABLE，但没有本脚本的配置；拒绝覆盖。"
     fi
     for row in "${rows[@]}"; do
         if [[ $row == "$2 $3 "* ]]; then found=1; else kept+=("$row"); fi

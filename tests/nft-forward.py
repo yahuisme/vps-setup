@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the reviewed script in disconnected IPv4 namespaces (root, unshare --net)."""
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -96,6 +97,26 @@ def fixture(tmp):
     # Only real nft and sysctl calls in the isolated network namespace.
     mock = tmp / 'mocks'
     mock.write_text('''
+    flock() {
+        if [[ ${NONBLOCKING_LOCK:-} == yes ]]; then
+            command flock -n "$@"
+        else
+            command flock "$@"
+        fi
+    }
+    ss() {
+        if [[ ${EXTRA_SS_TEXT:-} == yes ]]; then
+            local output line
+            output=$(command ss "$@") || return
+            while IFS= read -r line; do
+                if [[ -n $line ]]; then
+                    printf '%s cgroup:/fixture v6only:1 metadata\\n' "$line"
+                fi
+            done <<< "$output"
+        else
+            command ss "$@"
+        fi
+    }
     systemctl() {
         printf '%s\\n' "$*" >> "$TEST_ROOT/service.log"
         case "$*" in
@@ -108,6 +129,9 @@ def fixture(tmp):
     nft() {
         if [[ ${FAIL_LOAD:-} == yes && $1 == -f ]]; then
             printf 'injected nft load failure\\n' >&2
+            return 1
+        fi
+        if [[ ${FAIL_LIST:-} == yes && $* == 'list tables' ]]; then
             return 1
         fi
         command nft "$@"
@@ -127,9 +151,13 @@ def fixture(tmp):
 def exercise(tmp, workers):
     script, rules, unit, env = fixture(tmp)
 
-    def cli(*args, error=None, fault=False, sysctl_fault=False):
+    def cli(*args, error=None, fault=False, sysctl_fault=False, list_fault=False,
+            nonblocking_lock=False, extra_ss_text=False):
         result = run('bash', str(script), *args, env=env | {
             'FAIL_LOAD': 'yes' if fault else 'no', 'FAIL_ENABLE': 'yes' if sysctl_fault else 'no',
+            'FAIL_LIST': 'yes' if list_fault else 'no',
+            'NONBLOCKING_LOCK': 'yes' if nonblocking_lock else 'no',
+            'EXTRA_SS_TEXT': 'yes' if extra_ss_text else 'no',
         })
         if error:
             assert result.returncode == 1 and error in result.stderr, result
@@ -145,7 +173,13 @@ def exercise(tmp, workers):
         else:
             assert result.returncode == 0 and result.stdout.strip() == expected, result
 
-    assert '用法' in cli('--help')[0]
+    version, error = cli('--version')
+    assert re.fullmatch(r'v\d{2}\.\d{2}\.\d{2}\n', version) and not error
+    assert f'# 版本: {version}' in SCRIPT.read_text()
+    assert f'## nftables IPv4 端口转发\n\n版本：`{version.strip()}`\n' in (SCRIPT.parent / 'README.md').read_text()
+    help_text, _ = cli('--help')
+    assert '用法' in help_text and version.strip() in help_text
+    cli('--version', 'extra', error='用法见 --help')
     cli('add', RELAY, '00001', BACKEND, '41001', error='入口端口')
     cli('add', RELAY, '65536', BACKEND, '41001', error='入口端口')
     cli('add', RELAY, '40001', '198.51.100.20;#', '41001', error='目标地址')
@@ -191,7 +225,46 @@ def exercise(tmp, workers):
     assert rules.stat().st_mode & 0o777 == 0o600
     assert checked('sysctl', '-n', 'net.ipv4.ip_forward').strip() == '1'
     checked('systemd-analyze', 'verify', '--man=no', str(unit))
-    assert f'{RELAY}:40001 -> {BACKEND}:41001 (both)' in cli('list')[0]
+    saved_entry = f'{RELAY}:40001 -> {BACKEND}:41001 (both)'
+    assert cli('list') == (saved_entry + '\n', '')
+    output, error = cli('list', list_fault=True)
+    assert saved_entry in output and '无法查询' in error and 'systemctl start' not in error
+
+    # Readers may share the lock, but must not inspect a writer's intermediate state.
+    with (tmp / 'lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        assert cli('list', nonblocking_lock=True) == (saved_entry + '\n', '')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert cli('list', error='无法锁定规则配置', nonblocking_lock=True)[0] == ''
+    assert cli('list') == (saved_entry + '\n', '')
+
+    other = '192.0.2.11'
+    checked('ip', '-4', 'addr', 'add', other + '/32', 'dev', 'rt-client')
+    for protocol, kind, diagnostic in (
+        ('tcp', socket.SOCK_STREAM, '已有本机监听'),
+        ('udp', socket.SOCK_DGRAM, '已被本机使用'),
+    ):
+        for address, v6only, conflicts in (
+            (RELAY, None, True), (other, None, False), ('0.0.0.0', None, True),
+            ('::', 0, True), ('::', 1, False),
+            (f'::ffff:{RELAY}', 0, True), (f'::ffff:{other}', 0, False),
+            ('::ffff:0.0.0.0', 0, True),
+        ):
+            with socket.socket(socket.AF_INET if v6only is None else socket.AF_INET6, kind) as listener:
+                if v6only is not None:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+                listener.bind((address, 39001))
+                if protocol == 'tcp':
+                    listener.listen()
+                port = '39001'
+                args = ('add', RELAY, port, BACKEND, '41001', protocol)
+                if conflicts:
+                    cli(*args, error=diagnostic)
+                    cli(*args, error=diagnostic, extra_ss_text=True)
+                else:
+                    cli(*args)
+                    cli('remove', RELAY, port)
+    assert cli('list') == (saved_entry + '\n', '')
     cli('add', RELAY, '40002', BACKEND, '41002', 'udp')
     before = rules.read_bytes()
     cli('add', RELAY, '40001', BACKEND, '41002', 'tcp', error='加载规则失败', fault=True)
@@ -210,8 +283,14 @@ def exercise(tmp, workers):
     probe('udp', 40001, worker=client)
     boot_cmd, = (line.removeprefix('ExecStart=:') for line in unit.read_text().splitlines()
                  if line.startswith('ExecStart=:'))
-    # Replay the actual ExecStart command after clearing only the managed table.
-    checked('nft', 'delete', 'table', 'ip', TABLE)
+    # Simulate an external firewall reload, then replay the actual ExecStart payload.
+    firewall = tmp / 'firewall.nft'
+    firewall.write_text('flush ruleset\nadd table inet keep_me\n')
+    checked('nft', '-f', str(firewall))
+    assert checked('nft', 'list', 'tables').strip() == 'table inet keep_me'
+    output, error = cli('list')
+    assert f'{RELAY}:40002 -> {BACKEND}:41002 (udp)' in output
+    assert '未加载' in error and f'systemctl start {UNIT}' in error
     checked('sysctl', '-w', 'net.ipv4.ip_forward=0')
     saved = rules.read_bytes()
     rules.write_bytes(saved + b'delete table ip absent_fixture\n')
@@ -222,6 +301,8 @@ def exercise(tmp, workers):
     rules.write_bytes(saved)
     checked(*shlex.split(boot_cmd))
     assert checked('sysctl', '-n', 'net.ipv4.ip_forward').strip() == '1'
+    assert cli('list')[1] == ''
+    assert set(checked('nft', 'list', 'tables').splitlines()) == {'table inet keep_me', f'table ip {TABLE}'}
     probe('udp', 40002, '41002 198.51.100.1', worker=client)
     checked('sysctl', '-w', 'net.ipv4.ip_forward=0')
     cli('remove', RELAY, '40001')
@@ -239,7 +320,7 @@ def exercise(tmp, workers):
     assert checked('sysctl', '-n', 'net.ipv4.ip_forward').strip() == '1'
     service_calls = (tmp / 'service.log').read_text().splitlines()
     assert service_calls.count(f'enable {UNIT}') == 1, service_calls
-    print('PASS: same-source validation, TCP/UDP forwarding, NAT scope, reload, removal and rollback')
+    print('PASS: TCP/UDP, NAT scope, port conflicts, list locking, reload, removal and rollback')
 
 
 if __name__ == '__main__':
