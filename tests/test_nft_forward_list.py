@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Check relay list diagnostics with extracted functions and read-only mocks."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+SOURCE = (Path(__file__).resolve().parents[1] / 'nft-forward.sh').read_text()
+
+
+def extract(name):
+    block = re.search(r'^' + name + r'\(\) \{(?:[^\n]*\}|\n.*?^\})', SOURCE, re.M | re.S)
+    assert block is not None, name
+    return block[0]
+
+
+FUNCTIONS = '\n'.join(map(extract, ('has_table', 'list_rules')))
+SETUP = r'''
+set -euo pipefail
+TABLE=vps_setup_forward
+UNIT=vps-setup-nft-forward.service
+rows=()
+if [[ $SAVED = yes ]]; then rows=('192.0.2.10 40001 198.51.100.10 41001 both'); fi
+nft() {
+    [[ "$*" = 'list tables' ]] || return 99
+    echo nft >> calls
+    [[ $TABLE_STATE != error ]] || return 7
+    if [[ $TABLE_STATE = present ]]; then echo "table ip $TABLE"; fi
+}
+sysctl() {
+    [[ "$*" = '-n net.ipv4.ip_forward' ]] || return 99
+    echo sysctl >> calls
+    if [[ $FORWARD = error ]]; then echo 1; return 7; fi
+    printf '%s\n' "$FORWARD"
+}
+list_rules
+'''
+
+
+class RelayListTests(unittest.TestCase):
+    def check_list(self, *, saved='yes', table='present', forward='1'):
+        with tempfile.TemporaryDirectory(prefix='relay-list-') as tmp:
+            fixture = Path(tmp) / 'list.sh'
+            fixture.write_text(FUNCTIONS + '\n' + SETUP)
+            result = subprocess.run(['bash', str(fixture)], cwd=tmp, text=True,
+                                    capture_output=True, timeout=5,
+                                    env={**os.environ, 'SAVED': saved, 'TABLE_STATE': table, 'FORWARD': forward})
+            calls = Path(tmp) / 'calls'
+            self.assertEqual(result.returncode, 0, result)
+            if saved == 'yes':
+                self.assertEqual(result.stdout, '192.0.2.10:40001 -> 198.51.100.10:41001 (both)\n')
+            else:
+                self.assertIn('没有保存的规则', result.stdout)
+            return result.stderr, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_loaded_table_with_disabled_forwarding_has_recovery_hint(self):
+        warning, calls = self.check_list(forward='0')
+        self.assertIn('IPv4 转发未启用', warning)
+        self.assertIn('systemctl start vps-setup-nft-forward.service', warning)
+        self.assertEqual(calls, ['nft', 'sysctl'])
+
+    def test_failed_or_invalid_forwarding_query_does_not_look_healthy(self):
+        for state in ('error', 'unknown'):
+            with self.subTest(state=state):
+                warning, calls = self.check_list(forward=state)
+                self.assertIn('无法确认 IPv4 转发状态', warning)
+                self.assertEqual(calls, ['nft', 'sysctl'])
+
+    def test_controls(self):
+        self.assertEqual(self.check_list(saved='no'), ('', []))
+        for table, message in (('missing', '未加载'), ('error', '无法查询内核转发规则')):
+            warning, calls = self.check_list(table=table)
+            self.assertIn(message, warning)
+            self.assertEqual(calls, ['nft'])
+        self.assertEqual(self.check_list(), ('', ['nft', 'sysctl']))
+
+
+if __name__ == '__main__':
+    unittest.main()

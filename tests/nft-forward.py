@@ -305,6 +305,9 @@ def exercise(tmp, workers):
     assert set(checked('nft', 'list', 'tables').splitlines()) == {'table inet keep_me', f'table ip {TABLE}'}
     probe('udp', 40002, '41002 198.51.100.1', worker=client)
     checked('sysctl', '-w', 'net.ipv4.ip_forward=0')
+    output, error = cli('list')
+    assert f'{RELAY}:40002 -> {BACKEND}:41002 (udp)' in output
+    assert 'IPv4 转发未启用' in error and f'systemctl start {UNIT}' in error
     cli('remove', RELAY, '40001')
     assert checked('sysctl', '-n', 'net.ipv4.ip_forward').strip() == '0'
     checked('sysctl', '-w', 'net.ipv4.ip_forward=1')

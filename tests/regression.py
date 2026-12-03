@@ -743,6 +743,33 @@ configure_hostname
 ''')
         self.assertEqual(hosts.read_text(), current + '127.0.1.1\tnew-host another-alias # keep alias\n')
 
+    def test_hostname_repairs_symlinked_hosts_without_replacing_the_link(self):
+        hosts = self.root / 'etc/hosts'
+        target = hosts.with_name('managed-hosts')
+        target.write_text('127.0.1.1 old-host service-alias # keep\n127.0.1.10 other\n')
+        hosts.symlink_to(target.name)
+        self.run_shell(['configure_hostname'], r'''
+non_interactive=true NEW_HOSTNAME=new-host
+hostname() { printf 'old-host\n'; }
+hostnamectl() { [[ "$*" = 'set-hostname new-host' ]]; }
+configure_hostname
+''')
+        self.assertTrue(hosts.is_symlink(), 'hostname repair replaced the /etc/hosts link')
+        self.assertEqual(os.readlink(hosts), target.name)
+        self.assertEqual(target.read_text(), '127.0.1.1\tnew-host service-alias # keep\n127.0.1.10 other\n')
+
+    def test_hostname_does_not_change_runtime_name_when_hosts_link_is_broken(self):
+        hosts = self.root / 'etc/hosts'
+        hosts.symlink_to('missing')
+        self.run_shell(['configure_hostname'], r'''
+non_interactive=true NEW_HOSTNAME=new-host
+hostname() { printf 'old-host\n'; }
+hostnamectl() { printf 'unexpected hostname mutation\n' >> "$ROOT/calls"; }
+if configure_hostname; then exit 9; fi
+''')
+        self.assertEqual((self.root / 'calls').read_text(), '')
+        self.assertEqual(os.readlink(hosts), 'missing')
+
     def test_dns_default_order_and_help(self):
         path = self.root / 'etc/resolv.conf'
         path.write_text('# local\n')
@@ -833,16 +860,22 @@ configure_time_sync
         self.assertEqual((self.root / 'out').read_bytes(), b''.join(b'# vps-setup: ' + line for line in matching) + unrelated)
         self.assertEqual((self.root / 'replaced').read_bytes(), unrelated)
 
-    def test_readme_scope_and_defaults(self):
+    def test_readme_initializer_quick_start_matches_source(self):
         readme = (REPO / 'README.md').read_text()
-        for required in ['≤512 MiB', '513–1024 MiB', '2048 MiB', '尝试恢复该步骤', '不撤销已完成的步骤', 'search/options', 'ignoreip', '密码登录开关']:
-            self.assertIn(required, readme)
+        initializer = readme.split('## nftables IPv4 端口转发', 1)[0]
+        for required in ('Debian 10–13', 'Ubuntu 20.04 / 22.04 / 24.04 / 26.04 LTS',
+                         '**root**', '不支持容器', '锁定 DNS', 'DHCP/VPN', '替换现有 Swap（含分区）',
+                         '先放行防火墙和安全组', '保留原连接', '`bash install.sh --help`',
+                         '`/var/log/vps-init-*.log`'):
+            self.assertIn(required, initializer)
+        download = ('curl -fsSLo install.sh '
+                    'https://raw.githubusercontent.com/yahuisme/vps-setup/main/install.sh && bash install.sh')
+        self.assertEqual(re.findall(r'```bash\n(.*?)\n```', initializer, re.S), [download])
         version_match = re.search(r'^SCRIPT_VERSION="([^"]+)"$', SOURCE, re.M)
         self.assertIsNotNone(version_match)
         assert version_match is not None
         self.assertIn('# 版本: ' + version_match[1], SOURCE)
-        self.assertIn('版本：`' + version_match[1] + '`', readme)
-        self.assertNotIn('其余为 4 GiB', readme)
+        self.assertIn('版本：`' + version_match[1] + '`', initializer)
 
     def main_defaults_and_mocks(self):
         # Only reviewed scalar/array declarations, never source top-level code.

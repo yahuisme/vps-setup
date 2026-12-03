@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.11.29
+# 版本: v26.12.04
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.11.29"
+SCRIPT_VERSION="v26.12.04"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -339,7 +339,7 @@ install_packages() {
 
 configure_hostname() {
     section_header "2" "主机名配置"
-    local current_hostname final_hostname="" hosts_state new_name
+    local current_hostname final_hostname="" hosts_file=/etc/hosts hosts_state new_name
     current_hostname=$(hostname) || return 1
     log "  当前主机名：${current_hostname}${NC}"
     if [[ -n "$NEW_HOSTNAME" ]]; then
@@ -359,7 +359,11 @@ configure_hostname() {
         fi
     fi
     if [[ -n "$final_hostname" ]]; then
-        hostnamectl set-hostname "$final_hostname" >> "$LOG_FILE" 2>&1 || return 1
+        # Resolve the existing file before sed -i so a managed link is not lost.
+        if [[ ! -f "$hosts_file" ]] || ! hosts_file=$(realpath -e -- "$hosts_file"); then
+            result_warn "无法读取普通文件 /etc/hosts，未修改主机名"
+            return 1
+        fi
         # Reconcile hosts even when an earlier run already set the hostname.
         hosts_state=$(awk -v name="$final_hostname" '
             /^[[:space:]]*127\.0\.1\.1([[:space:]]|$)/ {
@@ -367,16 +371,17 @@ configure_hostname() {
                 if ($2 != name && index($2, name ".") != 1) stale=1
             }
             END { print (!found ? "missing" : stale ? "stale" : "current") }
-        ' /etc/hosts) || return 1
+        ' "$hosts_file") || return 1
+        hostnamectl set-hostname "$final_hostname" >> "$LOG_FILE" 2>&1 || return 1
         if [[ "$hosts_state" = stale ]]; then
             sed -i -E "/^[[:space:]]*127\.0\.1\.1([[:space:]]|$)/ {
                 /^[[:space:]]*127\.0\.1\.1[[:space:]]+${final_hostname}([[:space:]#.]|$)/b
                 s/^([[:space:]]*127\.0\.1\.1)[[:space:]]+[^[:space:]#]+/\\1\\t${final_hostname}/; t
                 s/^([[:space:]]*127\.0\.1\.1)/\\1\\t${final_hostname}/
-            }" /etc/hosts || return 1
+            }" "$hosts_file" || return 1
         elif [[ "$hosts_state" = missing ]]; then
-            append_line_break /etc/hosts || return 1
-            printf '%b\n' "127.0.1.1\t${final_hostname}" >> /etc/hosts || return 1
+            append_line_break "$hosts_file" || return 1
+            printf '%b\n' "127.0.1.1\t${final_hostname}" >> "$hosts_file" || return 1
         fi
         result_ok "主机名设为: ${final_hostname}"
     else
