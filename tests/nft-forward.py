@@ -286,6 +286,10 @@ def exercise(tmp, workers):
     # Simulate an external firewall reload, then replay the actual ExecStart payload.
     firewall = tmp / 'firewall.nft'
     firewall.write_text('flush ruleset\nadd table inet keep_me\n')
+    checked('nft', 'flush', 'chain', 'ip', TABLE, 'postrouting')
+    assert '规则不完整' in cli('list')[1]
+    checked('nft', 'flush', 'table', 'ip', TABLE)
+    assert '规则不完整' in cli('list')[1]
     checked('nft', '-f', str(firewall))
     assert checked('nft', 'list', 'tables').strip() == 'table inet keep_me'
     output, error = cli('list')

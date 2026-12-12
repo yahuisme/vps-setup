@@ -83,6 +83,9 @@ class Regression(unittest.TestCase):
         self.temp.cleanup()
 
     def run_shell(self, names, body, interactive_input=None, expected_returncode=0):
+        if 'configure_hostname' in names or 'parse_args' in names:
+            names = ['valid_hostname', *names]
+        names = ['restore_signal_traps', *names]
         if 'configure_ssh' in names or 'configure_fail2ban' in names:
             names = [n for n in names if not n.startswith('ssh_')] + [n for n in FUNCTIONS if n.startswith('ssh_')]
         if 'configure_fail2ban' in names and 'fail2ban_service_state' in FUNCTIONS:
@@ -780,7 +783,19 @@ if configure_hostname; then exit 9; fi
         readme = (REPO / 'README.md').read_text()
         for addresses in ['1.1.1.1 / 8.8.8.8', '2606:4700:4700::1111 / 2001:4860:4860::8888']:
             self.assertIn(addresses, help_text)
-            self.assertIn(addresses, readme)
+        self.assertIn('glibc 通常只使用前三个', help_text)
+        self.assertIn('锁定 DNS', readme)
+
+    def test_multi_device_swap_rounds_once(self):
+        output = self.run_shell(SWAP, r'''SWAP_SIZE_MB=512
+swapon() {
+    [[ $1 == --show=NAME,SIZE ]] || return 99
+    printf '/dev/a 268959744\n/dev/b 267911168\n'
+}
+swapoff() { exit 87; }
+configure_swap
+''')
+        self.assertIn('现有 Swap 与目标一致（512MB）', output)
 
     def test_swap_auto_tiers(self):
         for mem, target in [(256, 512), (512, 512), (513, 1024), (1024, 1024), (1025, 2048), (4096, 2048), (16384, 2048)]:

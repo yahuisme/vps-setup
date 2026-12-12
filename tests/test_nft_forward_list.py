@@ -25,10 +25,18 @@ UNIT=vps-setup-nft-forward.service
 rows=()
 if [[ $SAVED = yes ]]; then rows=('192.0.2.10 40001 198.51.100.10 41001 both'); fi
 nft() {
+    if [[ "$*" = "-n list table ip $TABLE" ]]; then
+        [[ $TABLE_STATE != unreadable ]] || return 7
+        echo 'chain prerouting {'
+        if [[ $TABLE_STATE != empty ]]; then echo 'counter dnat to 198.51.100.10:41001'; fi
+        echo 'chain postrouting {'
+        if [[ $TABLE_STATE = present ]]; then echo 'counter masquerade'; fi
+        return 0
+    fi
     [[ "$*" = 'list tables' ]] || return 99
     echo nft >> calls
     [[ $TABLE_STATE != error ]] || return 7
-    if [[ $TABLE_STATE = present ]]; then echo "table ip $TABLE"; fi
+    if [[ $TABLE_STATE != missing ]]; then echo "table ip $TABLE"; fi
 }
 sysctl() {
     [[ "$*" = '-n net.ipv4.ip_forward' ]] || return 99
@@ -69,9 +77,17 @@ class RelayListTests(unittest.TestCase):
                 self.assertIn('无法确认 IPv4 转发状态', warning)
                 self.assertEqual(calls, ['nft', 'sysctl'])
 
+    def test_empty_or_partial_table_is_not_loaded(self):
+        for state in ('empty', 'partial'):
+            warning, calls = self.check_list(table=state)
+            self.assertIn('规则不完整', warning)
+            self.assertIn('systemctl start vps-setup-nft-forward.service', warning)
+            self.assertNotIn('sysctl', calls)
+
     def test_controls(self):
         self.assertEqual(self.check_list(saved='no'), ('', []))
-        for table, message in (('missing', '未加载'), ('error', '无法查询内核转发规则')):
+        for table, message in (('missing', '未加载'), ('error', '无法查询内核转发规则'),
+                               ('unreadable', '无法查询内核转发规则')):
             warning, calls = self.check_list(table=table)
             self.assertIn(message, warning)
             self.assertEqual(calls, ['nft'])

@@ -91,6 +91,7 @@ class Transactions(unittest.TestCase):
     def run_case(self, names, body):
         source = (REPO/'install.sh').read_text()
         funcs = dict(re.findall(r'^([a-z_][a-z_0-9]*)\(\) \{\n(.*?^\})', source, re.M|re.S))
+        names = ['restore_signal_traps', *names]
         if 'configure_dns' in names:
             names = [n for n in funcs if n.startswith('dns_')] + names
         if {'configure_ssh', 'configure_fail2ban'}.intersection(names):

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
-# 版本: v26.12.04
+# 版本: v26.12.13
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
-SCRIPT_VERSION="v26.12.04"
+SCRIPT_VERSION="v26.12.13"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -132,7 +132,7 @@ check_endpoints() {
 has_table() { [[ $'\n'$1$'\n' == *$'\n'"table ip $TABLE"$'\n'* ]]; }
 
 list_rules() {
-    local row src port dst target proto tables forward
+    local row src port dst target proto tables forward rules
     if (( ${#rows[@]} == 0 )); then
         printf '没有保存的规则。\n'
         return
@@ -145,6 +145,15 @@ list_rules() {
         printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
     elif ! has_table "$tables"; then
         printf '警告：转发规则已保存但未加载；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
+    elif ! rules=$(nft -n list table ip "$TABLE"); then
+        printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
+    elif ! awk -v count="${#rows[@]}" '
+        $1 == "chain" { chain = $2 }
+        chain == "prerouting" && / dnat to / { pre++ }
+        chain == "postrouting" && / masquerade$/ { post++ }
+        END { exit !(pre == count && post == count) }
+    ' <<< "$rules"; then
+        printf '警告：内核转发规则不完整；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
     elif ! forward=$(sysctl -n net.ipv4.ip_forward) || [[ $forward != 0 && $forward != 1 ]]; then
         printf '警告：无法确认 IPv4 转发状态；请检查 net.ipv4.ip_forward。\n' >&2
     elif [[ $forward == 0 ]]; then

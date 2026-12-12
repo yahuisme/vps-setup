@@ -8,7 +8,7 @@ export TMPDIR="$root/tmp"
 mkdir -p "$TMPDIR"
 mkdir -p "$root/etc/sysctl.d" "$root/run/sysctl.d" "$root/usr/local/lib/sysctl.d" "$root/usr/lib/sysctl.d" "$root/lib/sysctl.d"
 # shellcheck disable=SC2218 # Deliberately use system awk before defining the fault injector.
-command awk '/^(bbr_[a-z_]+|configure_bbr)\(\) \{/ { copy=1 } copy { print } copy && /^}/ { copy=0 }' "$repo/install.sh" > "$root/functions"
+command awk '/^(restore_signal_traps|bbr_[a-z_]+|configure_bbr)\(\) \{/ { copy=1 } copy { print } copy && /^}/ { copy=0 }' "$repo/install.sh" > "$root/functions"
 # Match absolute path tokens, never path-like fragments in variable suffixes.
 python3 - "$root" <<'PY'
 from pathlib import Path

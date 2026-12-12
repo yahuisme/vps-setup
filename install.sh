@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.04
+# 版本: v26.12.13
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.04"
+SCRIPT_VERSION="v26.12.13"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -84,6 +84,12 @@ handle_error() {
 }
 
 
+restore_signal_traps() {
+    trap - INT TERM
+    # Only replay the shell's own trap -p output.
+    eval "$1"
+}
+
 has_ipv6() {
     ip -6 route show default 2>/dev/null | grep 'default' >/dev/null ||
         ip -6 addr show scope global 2>/dev/null | grep 'inet6' >/dev/null
@@ -144,6 +150,7 @@ ${YELLOW}▸ 其他${NC}
 启用 BBR、Fail2ban；Swap 使用 auto，容量不一致时替换全部现有 Swap。
 DNS 默认 IPv4：1.1.1.1 / 8.8.8.8；IPv6：2606:4700:4700::1111 / 2001:4860:4860::8888。
 DNS 参数须用引号包含两个地址；仅检测到 IPv6 时配置 IPv6 DNS。
+双栈时写入四个地址，glibc 通常只使用前三个。
 所有 VPS 统一静态接管 DNS，锁定 resolv.conf 并停用 systemd-resolved；不重启网络。
 自动 DHCP/VPN DNS 更新将被阻止；手动修改前执行 chattr -i /etc/resolv.conf。
 非交互模式仍执行默认初始化项目，不是仅执行显式指定的选项。
@@ -221,6 +228,10 @@ ensure_swap_fstab_entry() {
     fi
 }
 
+valid_hostname() {
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]
+}
+
 valid_ssh_port() {
     [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
@@ -232,7 +243,7 @@ parse_args() {
             -h|--help) [[ $# -eq 1 ]] || usage 2; usage 0 ;;
             --hostname)
                 require_value "$@"
-                [[ "$2" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || {
+                valid_hostname "$2" || {
                     printf '%b\n' "${RED}无效主机名: $2${NC}" >&2
                     exit 2
                 }
@@ -343,14 +354,14 @@ configure_hostname() {
     current_hostname=$(hostname) || return 1
     log "  当前主机名：${current_hostname}${NC}"
     if [[ -n "$NEW_HOSTNAME" ]]; then
-        if [[ "$NEW_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+        if valid_hostname "$NEW_HOSTNAME"; then
             final_hostname="$NEW_HOSTNAME"
         fi
     elif [[ "$non_interactive" = false ]]; then
         read -p "修改主机名? [y/N] " -r < /dev/tty || return 1
         if [[ "$REPLY" =~ ^[Yy]$ ]]; then
             read -r -p "新主机名（留空保持当前）: " new_name < /dev/tty || return 1
-            if [[ -n "$new_name" && "$new_name" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+            if valid_hostname "$new_name"; then
                 final_hostname="$new_name"
                 NEW_HOSTNAME="$new_name"
             elif [[ -n "$new_name" ]]; then
@@ -561,16 +572,10 @@ configure_bbr() {
         done < "$backup/target"
         [[ "$signal_rc" -eq 0 ]]
     }
-    local signal_rc=0 saved_int saved_term
-    saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
+    local signal_rc=0 saved_signals
+    saved_signals=$(trap -p INT TERM)
     trap 'signal_rc=130' INT
     trap 'signal_rc=143' TERM
-    bbr_restore_traps() {
-        trap - INT TERM
-        [[ -z "$saved_int" ]] || eval "$saved_int"
-        [[ -z "$saved_term" ]] || eval "$saved_term"
-        return 0
-    }
     if ! bbr_prepare || [[ "$signal_rc" -ne 0 ]] || ! bbr_apply || [[ "$signal_rc" -ne 0 ]]; then
         local restore_failed=false
         [[ -z "$tmp" ]] || rm -f -- "$tmp" || restore_failed=true
@@ -597,11 +602,11 @@ configure_bbr() {
             rm -rf -- "$backup"
             result_warn "拥塞控制变更失败，未提交或已恢复本次配置及运行参数"
         fi
-        bbr_restore_traps
+        restore_signal_traps "$saved_signals"
         [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
         return 1
     fi
-    bbr_restore_traps
+    restore_signal_traps "$saved_signals"
     if [[ "$retain_backup" = true ]]; then
         print_summary_row "原配置备份" "$backup"
     else
@@ -617,7 +622,7 @@ remove_fstab_swap_entries() {
 
 configure_swap() {
     section_header "6" "Swap 配置"
-    local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" current_total_mb=0 size_bytes swap_line
+    local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_line
     local active_swap new_swap="" backup old_moved=false new_installed=false
     local managed_active=false fstab_real fstab_staged
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
@@ -645,9 +650,10 @@ configure_swap() {
         [[ -n "$swap_line" ]] || continue
         size_bytes=${swap_line##* }
         [[ "$size_bytes" =~ ^[0-9]+$ ]] || return 1
-        current_total_mb=$((current_total_mb + (size_bytes + 524288) / 1048576))
+        total_bytes=$((total_bytes + 10#$size_bytes))
         if [[ "${swap_line% *}" = "$swap_file" ]]; then managed_active=true; fi
     done <<< "$sizes"
+    current_total_mb=$(((total_bytes + 524288) / 1048576))
     if [[ "$swap_mb" != 0 && "$current_total_mb" -eq "$swap_mb" ]]; then
         if [[ "$managed_active" = true ]]; then ensure_swap_fstab_entry || return 1; fi
         result_ok "现有 Swap 与目标一致（${swap_mb}MB），保留"
@@ -760,18 +766,12 @@ configure_swap() {
         fi
         return 1
     }
-    local signal_rc=0 saved_int saved_term
-    saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
+    local signal_rc=0 saved_signals
+    saved_signals=$(trap -p INT TERM)
     # A trap only records cancellation: finish recording the command's real outcome
     # before recovery, otherwise mv/swapoff can outlive or undo the rollback.
     trap 'signal_rc=130' INT
     trap 'signal_rc=143' TERM
-    swap_restore_traps() {
-        trap - INT TERM
-        [[ -z "$saved_int" ]] || eval "$saved_int"
-        [[ -z "$saved_term" ]] || eval "$saved_term"
-        return 0
-    }
     swap_apply() {
         local final_swap path
         while read -r active_swap priority; do
@@ -814,11 +814,11 @@ configure_swap() {
     }
     if ! swap_apply || [[ "$signal_rc" -ne 0 ]]; then
         rollback_swap || :
-        swap_restore_traps
+        restore_signal_traps "$saved_signals"
         [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
         return 1
     fi
-    swap_restore_traps
+    restore_signal_traps "$saved_signals"
     rm -rf "$backup" || return 1
     if [[ "$swap_mb" = 0 ]]; then
         result_ok "全部 Swap 已禁用，Swap 启动条目及 /swapfile 已移除"
@@ -1001,24 +1001,18 @@ configure_dns() {
         dns_verify_file || return 1
         [[ "$signal_rc" -eq 0 ]]
     }
-    local signal_rc=0 saved_int saved_term
-    saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
+    local signal_rc=0 saved_signals
+    saved_signals=$(trap -p INT TERM)
     # Defer local recovery until the in-flight command and its state flags agree.
     trap 'signal_rc=130' INT
     trap 'signal_rc=143' TERM
-    dns_restore_traps() {
-        trap - INT TERM
-        [[ -z "$saved_int" ]] || eval "$saved_int"
-        [[ -z "$saved_term" ]] || eval "$saved_term"
-        return 0
-    }
     if ! dns_apply || [[ "$signal_rc" -ne 0 ]]; then
         restore_dns || :
-        dns_restore_traps
+        restore_signal_traps "$saved_signals"
         [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
         return 1
     fi
-    dns_restore_traps
+    restore_signal_traps "$saved_signals"
     rm -f "$resolv_tmp" || return 1
     if [[ "$installed" = true || "$service_touched" = true ]]; then
         print_summary_row "原 DNS 备份" "$backup"
@@ -1031,7 +1025,7 @@ configure_dns() {
 dns_report() {
     print_summary_row "DNS 管理" "静态接管，已禁止自动覆盖"
     local summary="IPv4 ${PRIMARY_DNS_V4} / ${SECONDARY_DNS_V4}"
-    [[ "$1" != true ]] || summary+="，IPv6 ${PRIMARY_DNS_V6} / ${SECONDARY_DNS_V6}"
+    [[ "$1" != true ]] || summary+="，IPv6 ${PRIMARY_DNS_V6} / ${SECONDARY_DNS_V6}（glibc 通常只使用前三个地址）"
     result_ok "DNS 配置完成：$summary"
 }
 
@@ -1208,8 +1202,8 @@ configure_ssh() {
                 return 1
             fi
         }
-        local signal_rc=0 saved_int saved_term restart_needed='' failed=false
-        saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
+        local signal_rc=0 saved_signals restart_needed='' failed=false
+        saved_signals=$(trap -p INT TERM)
         # Keep the rollback in the foreground after any in-flight command returns.
         trap 'signal_rc=130' INT
         trap 'signal_rc=143' TERM
@@ -1222,9 +1216,7 @@ configure_ssh() {
                 rm -f -- "$ssh_tmp" "$ssh_backup" || :
             fi
         fi
-        trap - INT TERM
-        [[ -z "$saved_int" ]] || eval "$saved_int"
-        [[ -z "$saved_term" ]] || eval "$saved_term"
+        restore_signal_traps "$saved_signals"
         [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
         [[ "$failed" = false ]] || return 1
         rm -f -- "$ssh_backup" || return 1
@@ -1408,8 +1400,8 @@ EOF
         done <<< "$actions"
         [[ "$found" = true ]]
     }
-    local service_touched=false signal_rc=0 saved_int saved_term failed=false
-    saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
+    local service_touched=false signal_rc=0 saved_signals failed=false
+    saved_signals=$(trap -p INT TERM)
     # apt can start and enable Fail2ban before its jail has been written.
     trap 'signal_rc=130' INT
     trap 'signal_rc=143' TERM
@@ -1418,9 +1410,7 @@ EOF
         if [[ -n "$jail_tmp" ]]; then rm -f -- "$jail_tmp" || result_warn "无法清理 Fail2ban 临时文件：$jail_tmp"; fi
         if restore_fail2ban_jail; then result_warn "Fail2ban 安装、校验或启用失败，已恢复原 jail 和服务状态"; fi
     fi
-    trap - INT TERM
-    [[ -z "$saved_int" ]] || eval "$saved_int"
-    [[ -z "$saved_term" ]] || eval "$saved_term"
+    restore_signal_traps "$saved_signals"
     [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
     [[ "$failed" = false ]] || return 1
     rm -f -- "$jail_backup" || return 1
@@ -1467,7 +1457,7 @@ main() {
         0) print_summary_row "Swap" "禁用全部（含分区）" ;;
         *) print_summary_row "Swap" "${SWAP_SIZE_MB}MB" ;;
     esac
-    print_summary_row "DNS" "IPv4 ${PRIMARY_DNS_V4} / ${SECONDARY_DNS_V4}$(has_ipv6 && echo "，IPv6 ${PRIMARY_DNS_V6} / ${SECONDARY_DNS_V6}")"
+    print_summary_row "DNS" "IPv4 ${PRIMARY_DNS_V4} / ${SECONDARY_DNS_V4}$(has_ipv6 && echo "，IPv6 ${PRIMARY_DNS_V6} / ${SECONDARY_DNS_V6}（glibc 通常只使用前三个地址）")"
     print_summary_row "DNS 管理" "统一静态接管，停用 resolved 并禁止自动覆盖"
     print_summary_row "Fail2ban" "$([[ "$ENABLE_FAIL2BAN" = true ]] && echo "SSH 防护：5 分钟内失败 3 次永久封禁" || echo "跳过配置（保持已有服务）")"
     [[ -n "$NEW_SSH_PORT" ]] && print_summary_row "SSH 端口" "$NEW_SSH_PORT"
