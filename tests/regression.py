@@ -343,6 +343,17 @@ configure_ssh
                 self.assertNotIn('secret', out)
                 self.assertNotIn('injected', out)
 
+    def test_matching_swap_preserves_external_fstab_edit(self):
+        self.run_shell(FSTAB, r"""
+cp() {
+    command cp "$@" || return 1
+    printf '# external edit\n' >> "$ROOT/etc/fstab"
+}
+if ensure_swap_fstab_entry; then exit 80; fi
+[[ $(cat "$ROOT/etc/fstab") = $'# preserve\n# external edit' ]]
+[[ -z $(compgen -G "$ROOT/etc/fstab.vps-setup.*") ]]
+""")
+
     def test_fstab_repair_failure_preserves_original_bytes(self):
         for failure in ('shortwrite', 'rename'):
             with self.subTest(failure=failure):
@@ -807,6 +818,17 @@ swapoff() {{ return 99; }}
 configure_swap
 ''')
                 self.assertIn(f'现有 Swap 与目标一致（{target}MB）', output)
+
+    def test_matching_partition_skips_unrelated_swapfile(self):
+        (self.root / 'swapfile').write_text('not swap')
+        output = self.run_shell(SWAP, r"""SWAP_SIZE_MB=512
+swapon() { [[ $1 == --show=NAME,SIZE ]] && printf '/dev/mock 536866816\n'; }
+configure_swap
+""")
+        self.assertIn('现有 Swap 与目标一致', output)
+        self.assertEqual((self.root / 'swapfile').read_text(), 'not swap')
+        self.assertEqual((self.root / 'etc/fstab').read_text(), '# preserve\n')
+        self.assertEqual((self.root / 'calls').read_text(), '')
 
     def test_swap_equal_capacity_fstab(self):
         swap = self.root / 'swapfile'

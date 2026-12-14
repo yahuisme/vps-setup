@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.13
+# 版本: v26.12.14
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.13"
+SCRIPT_VERSION="v26.12.14"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -219,10 +219,15 @@ ensure_swap_fstab_entry() {
     ' "$fstab_real") || { result_warn "fstab 的 /swapfile 条目冲突，请自行整理"; return 1; }
     [[ "$state" = 0 ]] || return 0
     # Stage the append so short writes leave the live fstab byte-identical.
-    local staged
+    local staged before after current
+    # Detect edits during staging; the final check and rename are not atomic.
+    before=$(stat -c '%d:%i:%s:%z' -- "$fstab_real") || return 1
     staged=$(mktemp "${fstab_real}.vps-setup.XXXXXX") || return 1
     if ! cp -p -- "$fstab_real" "$staged" || ! append_swap_fstab_entry "$staged" ||
+       ! after=$(stat -c '%d:%i:%s:%z' -- "$fstab_real") || [[ "$before" != "$after" ]] ||
+       ! current=$(realpath -e -- /etc/fstab) || [[ "$current" != "$fstab_real" ]] ||
        ! mv -fT -- "$staged" "$fstab_real"; then
+        result_warn "fstab 已变更或无法写入，未完成 Swap 启动条目修复"
         rm -f -- "$staged"
         return 1
     fi
@@ -627,16 +632,6 @@ configure_swap() {
     local managed_active=false fstab_real fstab_staged
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
     local -A swap_options=()
-    # A fixed path is not ownership evidence: never retire unrelated data.
-    if [[ -e "$swap_file" || -L "$swap_file" ]]; then
-        local swap_type
-        if [[ -L "$swap_file" || ! -f "$swap_file" ]] ||
-           ! swap_type=$(blkid -p -s TYPE -o value -- "$swap_file" 2>/dev/null) || [[ "$swap_type" != swap ]]; then
-            result_warn "拒绝修改未识别的 Swap 普通文件：$swap_file"
-            return 1
-        fi
-    fi
-
     if [[ "$swap_mb" = auto ]]; then
         local mem_mb
         mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) || return 1
@@ -654,7 +649,19 @@ configure_swap() {
         if [[ "${swap_line% *}" = "$swap_file" ]]; then managed_active=true; fi
     done <<< "$sizes"
     current_total_mb=$(((total_bytes + 524288) / 1048576))
-    if [[ "$swap_mb" != 0 && "$current_total_mb" -eq "$swap_mb" ]]; then
+    local keep_swap=false
+    if [[ "$swap_mb" != 0 && "$current_total_mb" -eq "$swap_mb" ]]; then keep_swap=true; fi
+    # Partition-only matches need no access to an unrelated /swapfile.
+    if [[ "$keep_swap" = false || "$managed_active" = true ]] && [[ -e "$swap_file" || -L "$swap_file" ]]; then
+        local swap_type
+        if [[ -L "$swap_file" || ! -f "$swap_file" ]] ||
+           ! swap_type=$(blkid -p -s TYPE -o value -- "$swap_file" 2>/dev/null) || [[ "$swap_type" != swap ]]; then
+            result_warn "拒绝修改未识别的 Swap 普通文件：$swap_file"
+            return 1
+        fi
+    fi
+
+    if [[ "$keep_swap" = true ]]; then
         if [[ "$managed_active" = true ]]; then ensure_swap_fstab_entry || return 1; fi
         result_ok "现有 Swap 与目标一致（${swap_mb}MB），保留"
         return 0
