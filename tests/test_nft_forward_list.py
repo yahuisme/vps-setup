@@ -17,7 +17,7 @@ def extract(name):
     return block[0]
 
 
-FUNCTIONS = '\n'.join(map(extract, ('has_table', 'list_rules')))
+FUNCTIONS = '\n'.join(map(extract, ('has_table', 'render_table', 'normalize_table', 'list_rules')))
 SETUP = r'''
 set -euo pipefail
 TABLE=vps_setup_forward
@@ -25,12 +25,20 @@ UNIT=vps-setup-nft-forward.service
 rows=()
 if [[ $SAVED = yes ]]; then rows=('192.0.2.10 40001 198.51.100.10 41001 both'); fi
 nft() {
-    if [[ "$*" = "-n list table ip $TABLE" ]]; then
+    if [[ "$*" = "-s list table ip $TABLE" ]]; then
         [[ $TABLE_STATE != unreadable ]] || return 7
-        echo 'chain prerouting {'
-        if [[ $TABLE_STATE != empty ]]; then echo 'counter dnat to 198.51.100.10:41001'; fi
-        echo 'chain postrouting {'
-        if [[ $TABLE_STATE = present ]]; then echo 'counter masquerade'; fi
+        printf '%s\n' "table ip $TABLE {" '    chain prerouting {' \
+            '        type nat hook prerouting priority -100; policy accept;'
+        if [[ $TABLE_STATE != empty ]]; then
+            printf '%s\n' '        fib daddr type != local return' \
+                '        ip daddr 192.0.2.10 meta l4proto { tcp, udp } th dport 40001 counter dnat to 198.51.100.10:41001'
+        fi
+        printf '%s\n' '    }' '' '    chain postrouting {' \
+            '        type nat hook postrouting priority 100; policy accept;'
+        if [[ $TABLE_STATE = present ]]; then
+            echo '        meta l4proto { tcp, udp } ct status dnat ct original ip daddr 192.0.2.10 ct original proto-dst 40001 ip daddr 198.51.100.10 th dport 41001 counter masquerade'
+        fi
+        printf '%s\n' '    }' '}'
         return 0
     fi
     [[ "$*" = 'list tables' ]] || return 99

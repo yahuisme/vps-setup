@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
-# 版本: v26.12.13
+# 版本: v26.12.17
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
-SCRIPT_VERSION="v26.12.13"
+SCRIPT_VERSION="v26.12.17"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -72,12 +72,17 @@ load_rows() {
 }
 
 render_rules() {
-    local row src port dst target proto match
+    local row
     printf '%s\n' "$HEADER"
     for row in "${rows[@]}"; do printf '# map %s\n' "$row"; done
     # Replace (or remove) only our own table in one nft transaction.
     printf 'add table ip %s\ndelete table ip %s\n' "$TABLE" "$TABLE"
     (( ${#rows[@]} )) || return 0
+    render_table
+}
+
+render_table() {
+    local row src port dst target proto match
     printf 'table ip %s {\n' "$TABLE"
     printf '%s\n' '    chain prerouting {' \
         '        type nat hook prerouting priority dstnat; policy accept;' \
@@ -131,8 +136,20 @@ check_endpoints() {
 
 has_table() { [[ $'\n'$1$'\n' == *$'\n'"table ip $TABLE"$'\n'* ]]; }
 
+normalize_table() {
+    # Stateless dumps omit counter values. nft may fold a single-protocol match
+    # into the port expression and print NAT priorities by name or number.
+    sed -E '
+        s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d
+        s/^(type nat hook prerouting priority )-100;/\1dstnat;/
+        s/^(type nat hook postrouting priority )100;/\1srcnat;/
+        s/^(ip daddr [0-9.]+) meta l4proto (tcp|udp) th dport /\1 \2 dport /
+        s/^meta l4proto (tcp|udp) (ct status dnat ct original ip daddr [0-9.]+ ct original proto-dst [0-9]+ ip daddr [0-9.]+) th dport /\2 \1 dport /
+    '
+}
+
 list_rules() {
-    local row src port dst target proto tables forward rules
+    local row src port dst target proto tables forward rules expected actual
     if (( ${#rows[@]} == 0 )); then
         printf '没有保存的规则。\n'
         return
@@ -145,15 +162,11 @@ list_rules() {
         printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
     elif ! has_table "$tables"; then
         printf '警告：转发规则已保存但未加载；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
-    elif ! rules=$(nft -n list table ip "$TABLE"); then
+    elif ! rules=$(nft -s list table ip "$TABLE") || ! actual=$(normalize_table <<< "$rules") ||
+         ! expected=$(render_table | normalize_table); then
         printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
-    elif ! awk -v count="${#rows[@]}" '
-        $1 == "chain" { chain = $2 }
-        chain == "prerouting" && / dnat to / { pre++ }
-        chain == "postrouting" && / masquerade$/ { post++ }
-        END { exit !(pre == count && post == count) }
-    ' <<< "$rules"; then
-        printf '警告：内核转发规则不完整；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
+    elif [[ $actual != "$expected" ]]; then
+        printf '警告：内核转发规则不完整或与保存的配置不一致；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
     elif ! forward=$(sysctl -n net.ipv4.ip_forward) || [[ $forward != 0 && $forward != 1 ]]; then
         printf '警告：无法确认 IPv4 转发状态；请检查 net.ipv4.ip_forward。\n' >&2
     elif [[ $forward == 0 ]]; then

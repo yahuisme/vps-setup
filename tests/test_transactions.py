@@ -332,6 +332,24 @@ configure_swap
         self.assertEqual((self.root/'etc/fstab').read_text(), '# original\n# external edit\n')
         self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
 
+    def test_swap_preserves_concurrent_fstab_mode_change(self):
+        self.state['active'] = [['/dev/mock', -2, '']]
+        fstab = self.root / 'etc/fstab'
+        fstab.chmod(0o644)
+        out = self.run_case(reg.SWAP, r'''
+SWAP_SIZE_MB=0
+swapoff() {
+    python3 "$ROOT/mock.py" swapoff "$@" || return 1
+    chmod 600 "$ROOT/etc/fstab"
+}
+configure_swap
+''')
+        self.assertEqual(fstab.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(fstab.read_text(), '# original\n')
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn('fstab 已被其他操作修改', out.stdout)
+        self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
+
     def test_ssh_term_after_dropin_rename_restores_without_restart(self):
         dropin = self.root/'etc/ssh/sshd_config.d/99-vps-setup.conf'
         dropin.parent.mkdir(parents=True)

@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.14
+# 版本: v26.12.17
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.14"
+SCRIPT_VERSION="v26.12.17"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -221,10 +221,10 @@ ensure_swap_fstab_entry() {
     # Stage the append so short writes leave the live fstab byte-identical.
     local staged before after current
     # Detect edits during staging; the final check and rename are not atomic.
-    before=$(stat -c '%d:%i:%s:%z' -- "$fstab_real") || return 1
+    before=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || return 1
     staged=$(mktemp "${fstab_real}.vps-setup.XXXXXX") || return 1
     if ! cp -p -- "$fstab_real" "$staged" || ! append_swap_fstab_entry "$staged" ||
-       ! after=$(stat -c '%d:%i:%s:%z' -- "$fstab_real") || [[ "$before" != "$after" ]] ||
+       ! after=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || [[ "$before" != "$after" ]] ||
        ! current=$(realpath -e -- /etc/fstab) || [[ "$current" != "$fstab_real" ]] ||
        ! mv -fT -- "$staged" "$fstab_real"; then
         result_warn "fstab 已变更或无法写入，未完成 Swap 启动条目修复"
@@ -629,7 +629,7 @@ configure_swap() {
     section_header "6" "Swap 配置"
     local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_line
     local active_swap new_swap="" backup old_moved=false new_installed=false
-    local managed_active=false fstab_real fstab_staged
+    local managed_active=false fstab_real fstab_staged fstab_before
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
     local -A swap_options=()
     if [[ "$swap_mb" = auto ]]; then
@@ -676,6 +676,7 @@ configure_swap() {
     fi
 
     fstab_real=$(realpath -e -- /etc/fstab) && [[ -f "$fstab_real" ]] || return 1
+    fstab_before=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || return 1
     active_state=$(swapon --show=NAME,PRIO --noheadings --raw) || return 1
     fstab_entries=$(findmnt --fstab --tab-file "$fstab_real" --evaluate --noheadings --raw --output SOURCE,FSTYPE,OPTIONS) || find_rc=$?
     [[ "$find_rc" -le 1 && ( "$find_rc" -eq 0 || -z "$fstab_entries" ) ]] || return 1
@@ -780,7 +781,7 @@ configure_swap() {
     trap 'signal_rc=130' INT
     trap 'signal_rc=143' TERM
     swap_apply() {
-        local final_swap path
+        local final_swap path fstab_now
         while read -r active_swap priority; do
             [[ -n "$active_swap" ]] || continue
             [[ "$signal_rc" -eq 0 ]] || return 1
@@ -811,8 +812,11 @@ configure_swap() {
         [[ "$signal_rc" -eq 0 ]] || return 1
         if [[ "$swap_mb" = 0 ]]; then [[ -z "$final_swap" ]] || return 1
         else [[ "$final_swap" = "$swap_file" ]] || return 1; fi
-        # Detect edits made while Swap was changing; comparison and rename are not a CAS.
-        if [[ "$(realpath -e -- /etc/fstab)" != "$fstab_real" ]] || ! cmp -s -- "$backup/fstab" "$fstab_real"; then
+        # Check metadata too: cmp misses chmod, chown and identical-content replacements.
+        # The final check and rename are not atomic.
+        if [[ "$(realpath -e -- /etc/fstab)" != "$fstab_real" ]] ||
+           ! fstab_now=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || [[ "$fstab_now" != "$fstab_before" ]] ||
+           ! cmp -s -- "$backup/fstab" "$fstab_real"; then
             result_warn "fstab 已被其他操作修改或无法读取，保留其内容并恢复活动 Swap"
             return 1
         fi

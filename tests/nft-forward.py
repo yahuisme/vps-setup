@@ -286,6 +286,23 @@ def exercise(tmp, workers):
     # Simulate an external firewall reload, then replay the actual ExecStart payload.
     firewall = tmp / 'firewall.nft'
     firewall.write_text('flush ruleset\nadd table inet keep_me\n')
+    # Same rule counts do not guarantee the saved targets, scope or chain setup.
+    saved = rules.read_text()
+    drift = tmp / 'drift.nft'
+    for old, new in (
+        (f'dnat to {BACKEND}:41002', f'dnat to {BACKEND}:41001'),
+        (f'ct original ip daddr {RELAY}', 'ct original ip daddr 192.0.2.11'),
+        ('fib daddr type != local return', 'fib daddr type != local drop'),
+        ('priority srcnat; policy accept;', 'priority srcnat + 1; policy accept;'),
+    ):
+        assert old in saved
+        drift.write_text(saved.replace(old, new, 1))
+        checked('nft', '-f', str(drift))
+        output, error = cli('list')
+        assert len(output.splitlines()) == 2 and '规则不完整' in error, (old, output, error)
+        assert rules.read_text() == saved
+    checked('nft', '-f', str(rules))
+    assert cli('list')[1] == ''
     checked('nft', 'flush', 'chain', 'ip', TABLE, 'postrouting')
     assert '规则不完整' in cli('list')[1]
     checked('nft', 'flush', 'table', 'ip', TABLE)
