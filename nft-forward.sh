@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
-# 版本: v26.12.17
+# 版本: v26.12.18
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
-SCRIPT_VERSION="v26.12.17"
+SCRIPT_VERSION="v26.12.18"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -148,8 +148,17 @@ normalize_table() {
     '
 }
 
+# 0: exact stateless match, 1: drift, 2: query or rendering failure.
+table_matches() {
+    local rules actual expected
+    rules=$(nft -s list table ip "$TABLE") || return 2
+    actual=$(normalize_table <<< "$rules") || return 2
+    expected=$(render_table | normalize_table) || return 2
+    [[ $actual == "$expected" ]]
+}
+
 list_rules() {
-    local row src port dst target proto tables forward rules expected actual
+    local row src port dst target proto tables forward
     if (( ${#rows[@]} == 0 )); then
         printf '没有保存的规则。\n'
         return
@@ -162,15 +171,16 @@ list_rules() {
         printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
     elif ! has_table "$tables"; then
         printf '警告：转发规则已保存但未加载；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
-    elif ! rules=$(nft -s list table ip "$TABLE") || ! actual=$(normalize_table <<< "$rules") ||
-         ! expected=$(render_table | normalize_table); then
-        printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
-    elif [[ $actual != "$expected" ]]; then
+    elif table_matches; then
+        if ! forward=$(sysctl -n net.ipv4.ip_forward) || [[ $forward != 0 && $forward != 1 ]]; then
+            printf '警告：无法确认 IPv4 转发状态；请检查 net.ipv4.ip_forward。\n' >&2
+        elif [[ $forward == 0 ]]; then
+            printf '警告：规则已加载，但 IPv4 转发未启用；运行 systemctl start %s 恢复。\n' "$UNIT" >&2
+        fi
+    elif [[ $? == 1 ]]; then
         printf '警告：内核转发规则不完整或与保存的配置不一致；运行 systemctl start %s 重新加载。\n' "$UNIT" >&2
-    elif ! forward=$(sysctl -n net.ipv4.ip_forward) || [[ $forward != 0 && $forward != 1 ]]; then
-        printf '警告：无法确认 IPv4 转发状态；请检查 net.ipv4.ip_forward。\n' >&2
-    elif [[ $forward == 0 ]]; then
-        printf '警告：规则已加载，但 IPv4 转发未启用；运行 systemctl start %s 恢复。\n' "$UNIT" >&2
+    else
+        printf '警告：无法查询内核转发规则；以上仅为已保存的规则。\n' >&2
     fi
 }
 
@@ -220,6 +230,8 @@ apply_rules() (
     if [[ $action == add ]]; then
         forward=$(sysctl -n net.ipv4.ip_forward) || die '无法读取 IPv4 转发状态。'
         [[ $forward == 0 || $forward == 1 ]] || die 'IPv4 转发状态未知。'
+        # A healthy repeat must not replace the file or reset live counters.
+        if (( unchanged )) && [[ $forward == 1 ]] && table_matches 2>/dev/null; then return 0; fi
     fi
     if [[ -e $RULES ]]; then
         ln -T -- "$RULES" "$stage/previous" || die '无法备份原规则。'
@@ -254,8 +266,7 @@ cleanup() {
 }
 
 main() {
-    local action=${1-} src port dst target proto row tables found=0 lock_mode=-x
-    local -a kept=()
+    local action=${1-} src port dst target proto tables i found=0 unchanged=0 lock_mode=-x
     case $action in
         -h|--help) [[ $# == 1 ]] || die '用法见 --help。'; usage; return ;;
         --version) [[ $# == 1 ]] || die '用法见 --help。'; printf '%s\n' "$SCRIPT_VERSION"; return ;;
@@ -295,12 +306,17 @@ main() {
         tables=$(nft list tables) || die '无法查询 nftables，请检查内核和权限。'
         ! has_table "$tables" || die "已有同名表 ip $TABLE，但没有本脚本的配置；拒绝覆盖。"
     fi
-    for row in "${rows[@]}"; do
-        if [[ $row == "$2 $3 "* ]]; then found=1; else kept+=("$row"); fi
+    for i in "${!rows[@]}"; do
+        [[ ${rows[i]} == "$2 $3 "* ]] || continue
+        found=1
+        if [[ $action == add && ${rows[i]} == "$2 $3 $4 $5 ${6-both}" ]]; then
+            unchanged=1
+        else
+            unset 'rows[i]'
+        fi
     done
-    rows=("${kept[@]}")
     if [[ $action == add ]]; then
-        rows+=("$2 $3 $4 $5 ${6-both}")
+        if (( ! unchanged )); then rows+=("$2 $3 $4 $5 ${6-both}"); fi
     elif (( ! found )); then
         die "未保存 $2:$3 的转发规则。"
     fi

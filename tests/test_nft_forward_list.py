@@ -17,7 +17,7 @@ def extract(name):
     return block[0]
 
 
-FUNCTIONS = '\n'.join(map(extract, ('has_table', 'render_table', 'normalize_table', 'list_rules')))
+FUNCTIONS = '\n'.join(map(extract, ('has_table', 'render_table', 'normalize_table', 'table_matches', 'list_rules')))
 SETUP = r'''
 set -euo pipefail
 TABLE=vps_setup_forward

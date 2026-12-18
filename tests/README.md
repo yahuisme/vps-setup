@@ -14,11 +14,11 @@
 也可使用 `hermes-vps-audit.slice`；须确认所有测试位于同一个有上限的 slice（≤4 GiB、Swap=0），并将私有 `TMPDIR` 显式传给 transient service。测试最多两个任务并行。
 
 - `regression.py`：CLI/主流程/前置校验、主机名与 hosts、时区/时间同步/软件包、BBR 键匹配、Swap、DNS、真实 SSH/Fail2ban 解析及故障回滚；可追加 `Regression.test_name` 只跑受影响测试。
-- `test_transactions.py`：真实 INT/TERM、操作完成后返回失败、Swap 优先级/discard 与部分失败恢复；可追加 `Transactions.test_name`。可选 `TRANSACTION_EVIDENCE` 保留该次私有 fixture 及 stdout/stderr/status，目录不可跨测试身份复用。
+- `test_transactions.py`：真实 INT/TERM、操作完成后返回失败、Swap 分配中断清理、重复禁用、优先级/discard 与部分失败恢复；可追加 `Transactions.test_name`。可选 `TRANSACTION_EVIDENCE` 保留该次私有 fixture 及 stdout/stderr/status，目录不可跨测试身份复用。
 - `bbr-transaction.sh`：精确键接管、所有 procps 配置目录、symlink 去重、字节保留、重复执行及各阶段故障恢复。
 - `fail2ban-runtime.py`：只读模拟运行期查询，答案来自真实合并配置 dump，不连接 daemon。
 
-`nft-forward.py` 需 root、`nftables`、`iproute2`、`util-linux` 和 `systemd-analyze`。它在断网的独立网络命名空间内验证 TCP/UDP 实际收发、SNAT 范围、重载与失败回滚；也验证 `list` 能检测规则数量不变的配置偏差。配置写入私有 `$TMPDIR`，systemctl 由 mock 代替，不验证真实开机加载：
+`nft-forward.py` 需 root、`nftables`、`iproute2`、`util-linux` 和 `systemd-analyze`。它在断网的独立网络命名空间内验证 TCP/UDP 实际收发、SNAT 范围、重复添加时保留计数器、配置偏差修复、重载与失败回滚；也验证 `list` 能检测规则数量不变的配置偏差。配置写入私有 `$TMPDIR`，systemctl 由 mock 代替，不验证真实开机加载：
 
 ```bash
 /opt/test-tools/bin/run-bounded-test unshare --net /opt/test-tools/run-in-repo "$PWD" python3 tests/nft-forward.py

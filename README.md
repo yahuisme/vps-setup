@@ -1,6 +1,6 @@
 # VPS 一键初始化设置脚本
 
-版本：`v26.12.17`
+版本：`v26.12.18`
 
 ## VPS 初始化
 
@@ -16,7 +16,7 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main
 
 ## nftables IPv4 端口转发
 
-版本：`v26.12.17`
+版本：`v26.12.18`
 
 独立运行，建议 Debian 11+ 或 Ubuntu 22.04 及更新的 LTS 版本。需 systemd 和 `curl`、`nftables`、`iproute2`，以 **root** 运行：
 

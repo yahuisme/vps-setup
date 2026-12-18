@@ -197,6 +197,40 @@ exit "$rc"
         self.assertEqual((self.root/'traps-before').read_text(), (self.root/'traps-after').read_text())
         self.assertFalse((self.root/'original-handler').exists())
 
+    def test_swap_cancel_during_allocation_cleans_staging(self):
+        self.state['active'] = [['/dev/mock', -2, '']]
+        for signal, status in [('TERM', 143), ('INT', 130)]:
+            with self.subTest(signal=signal):
+                out = self.run_case(reg.SWAP, r'''
+SWAP_SIZE_MB=512
+fallocate() {
+    printf 'partial' > "$3"
+    printf '%s' "$3" > "$ROOT/allocated"
+    kill -SIGNAL "$BASHPID"
+    return 1
+}
+dd() { touch "$ROOT/unwanted-retry"; }
+configure_swap
+'''.replace('SIGNAL', signal))
+                path = Path((self.root/'allocated').read_text())
+                self.assertFalse(path.exists(), path)
+                self.assertEqual(out.returncode, status, out.stdout + out.stderr)
+                self.assertFalse((self.root/'unwanted-retry').exists())
+                self.assertFalse(list(self.root.glob('swapfile.backup.*')))
+                self.assertFalse(list(self.root.glob('etc/fstab.vps-setup.*')))
+                self.assertNotIn('swapoff ', (self.root/'calls').read_text())
+
+    def test_swap_already_disabled_keeps_fstab(self):
+        fstab = self.root/'etc/fstab'
+        fstab.write_text('# keep\n/dev/mock none swap sw,noauto 0 0\n')
+        for attempt in range(2):
+            before = fstab.stat().st_ino
+            out = self.run_case(reg.SWAP, 'SWAP_SIZE_MB=0\nconfigure_swap\n')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(fstab.read_text(), '# keep\n')
+            if attempt:
+                self.assertEqual(fstab.stat().st_ino, before)
+
     def test_swap_term_after_old_rename(self):
         self.swap_signal_case('TERM')
 

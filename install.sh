@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.17
+# 版本: v26.12.18
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.17"
+SCRIPT_VERSION="v26.12.18"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -628,8 +628,8 @@ remove_fstab_swap_entries() {
 configure_swap() {
     section_header "6" "Swap 配置"
     local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_line
-    local active_swap new_swap="" backup old_moved=false new_installed=false
-    local managed_active=false fstab_real fstab_staged fstab_before
+    local active_swap new_swap="" backup="" old_moved=false new_installed=false
+    local managed_active=false fstab_real fstab_staged="" fstab_before
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
     local -A swap_options=()
     if [[ "$swap_mb" = auto ]]; then
@@ -666,7 +666,12 @@ configure_swap() {
         result_ok "现有 Swap 与目标一致（${swap_mb}MB），保留"
         return 0
     fi
+    fstab_real=$(realpath -e -- /etc/fstab) && [[ -f "$fstab_real" ]] || return 1
     if [[ "$swap_mb" = 0 ]]; then
+        if [[ -z "$sizes" && ! -e "$swap_file" ]] && remove_fstab_swap_entries "$fstab_real" | cmp -s -- "$fstab_real" -; then
+            result_ok "全部 Swap 已禁用，无需修改"
+            return 0
+        fi
         result_warn "将禁用全部 Swap（含分区），移除 Swap 启动条目及 /swapfile"
     else
         step_info "Swap 目标：${swap_mb}MB；当前：${current_total_mb}MB"
@@ -675,7 +680,6 @@ configure_swap() {
         fi
     fi
 
-    fstab_real=$(realpath -e -- /etc/fstab) && [[ -f "$fstab_real" ]] || return 1
     fstab_before=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || return 1
     active_state=$(swapon --show=NAME,PRIO --noheadings --raw) || return 1
     fstab_entries=$(findmnt --fstab --tab-file "$fstab_real" --evaluate --noheadings --raw --output SOURCE,FSTYPE,OPTIONS) || find_rc=$?
@@ -696,27 +700,26 @@ configure_swap() {
     done <<< "$active_state"
     # Linux cannot assign negative priorities: stop lowest first, restore in reverse.
     active_state=$(LC_ALL=C sort -k2,2n <<< "$active_state") || return 1
-    if [[ "$swap_mb" != 0 ]]; then
-        check_disk_space $((swap_mb + 100)) || return 1
-        new_swap=$(mktemp "${swap_file}.new.XXXXXX") || return 1
-        if ! { fallocate -l "${swap_mb}M" "$new_swap" >> "$LOG_FILE" 2>&1 ||
-            dd if=/dev/zero of="$new_swap" bs=1M count="$swap_mb" status=none >> "$LOG_FILE" 2>&1; } ||
-            ! chmod 600 "$new_swap" || ! mkswap "$new_swap" >> "$LOG_FILE" 2>&1; then
-            rm -f "$new_swap"; return 1
+    # Cover allocation too: cancellation must not leave a large file or retry with dd.
+    swap_prepare() {
+        if [[ "$swap_mb" != 0 ]]; then
+            check_disk_space $((swap_mb + 100)) || return 1
+            new_swap=$(mktemp "${swap_file}.new.XXXXXX") || return 1
+            if ! fallocate -l "${swap_mb}M" "$new_swap" >> "$LOG_FILE" 2>&1; then
+                [[ "$signal_rc" -eq 0 ]] || return 1
+                dd if=/dev/zero of="$new_swap" bs=1M count="$swap_mb" status=none >> "$LOG_FILE" 2>&1 || return 1
+            fi
+            [[ "$signal_rc" -eq 0 ]] || return 1
+            chmod 600 "$new_swap" && mkswap "$new_swap" >> "$LOG_FILE" 2>&1 || return 1
         fi
-    fi
-    # 同一文件系统保存旧文件，提交前不删除；只清理本次创建的路径。
-    backup=$(mktemp -d "${swap_file}.backup.XXXXXX") || { [[ -z "$new_swap" ]] || rm -f "$new_swap"; return 1; }
-    fstab_staged=$(mktemp "${fstab_real}.vps-setup.XXXXXX") || {
-        [[ -z "$new_swap" ]] || rm -f -- "$new_swap"
-        rmdir -- "$backup"; return 1
+        [[ "$signal_rc" -eq 0 ]] || return 1
+        backup=$(mktemp -d "${swap_file}.backup.XXXXXX") || return 1
+        fstab_staged=$(mktemp "${fstab_real}.vps-setup.XXXXXX") || return 1
+        cp -p -- "$fstab_real" "$backup/fstab" || return 1
+        cp -p -- "$backup/fstab" "$fstab_staged" || return 1
+        remove_fstab_swap_entries "$backup/fstab" > "$fstab_staged" || return 1
+        [[ "$swap_mb" = 0 ]] || append_swap_fstab_entry "$fstab_staged"
     }
-    if ! cp -p -- "$fstab_real" "$backup/fstab" || ! cp -p -- "$backup/fstab" "$fstab_staged" ||
-       ! remove_fstab_swap_entries "$backup/fstab" > "$fstab_staged" ||
-       { [[ "$swap_mb" != 0 ]] && ! append_swap_fstab_entry "$fstab_staged"; }; then
-        [[ -z "$new_swap" ]] || rm -f -- "$new_swap"
-        rm -rf -- "$backup" "$fstab_staged"; return 1
-    fi
     rollback_swap() {
         local restore_failed=false swap_file_blocked=false item remaining reverse_snapshot path attempt
         local -A active_names=()
@@ -823,6 +826,13 @@ configure_swap() {
         [[ "$signal_rc" -eq 0 ]] || return 1
         mv -fT -- "$fstab_staged" "$fstab_real"
     }
+    if ! swap_prepare || [[ "$signal_rc" -ne 0 ]]; then
+        rm -f -- "$new_swap" "$fstab_staged" || result_warn "无法清理 Swap 暂存文件：$new_swap $fstab_staged"
+        rm -rf -- "$backup" || result_warn "无法清理 Swap 暂存目录：$backup"
+        restore_signal_traps "$saved_signals"
+        [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
+        return 1
+    fi
     if ! swap_apply || [[ "$signal_rc" -ne 0 ]]; then
         rollback_swap || :
         restore_signal_traps "$saved_signals"

@@ -277,6 +277,17 @@ def exercise(tmp, workers):
     probe('tcp', 40002, worker=client)
     probe('udp', 40002, '41002 198.51.100.1', worker=client)
 
+    # Repeating an existing mapping must not reorder rules or reset live counters.
+    inode = rules.stat().st_ino
+    counters = checked('nft', 'list', 'table', 'ip', TABLE)
+    assert re.search(r'counter packets [1-9]', counters)
+    cli(*add)
+    assert rules.stat().st_ino == inode and rules.read_bytes() == before
+    assert checked('nft', 'list', 'table', 'ip', TABLE) == counters
+    checked('nft', 'flush', 'chain', 'ip', TABLE, 'postrouting')
+    cli(*add)
+    assert cli('list')[1] == ''
+
     cli('add', RELAY, '40001', BACKEND, '41002', 'tcp')
     cli('add', RELAY, '40001', BACKEND, '41002', 'tcp')
     probe('tcp', 40001, '41002 198.51.100.1', worker=client)
