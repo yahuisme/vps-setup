@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.18
+# 版本: v26.12.22
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.18"
+SCRIPT_VERSION="v26.12.22"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -33,6 +33,7 @@ non_interactive=false
 LOG_FILE=""
 # 后台 apt(如 unattended-upgrades)持锁时最多等待 600 秒，避免直接失败
 APT_LOCK_WAIT=(-o DPkg::Lock::Timeout=600)
+APT_UPDATED=false
 
 log() {
     printf '%b\n' "$1"
@@ -344,12 +345,39 @@ pre_flight_checks() {
     result_ok "系统: ${os_name}"
 }
 
-install_packages() {
-    section_header "1" "软件包安装"
+# Refresh once, only if an installation or explicit upgrade needs the index.
+apt_refresh() {
+    [[ "$APT_UPDATED" = false ]] || return 0
     step_info "更新软件包列表..."
     DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" update -qq >> "$LOG_FILE" 2>&1 || return 1
+    APT_UPDATED=true
+}
+
+apt_install() {
+    apt_refresh || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y "$@" >> "$LOG_FILE" 2>&1
+}
+
+install_packages() {
+    section_header "1" "软件包安装"
+    local states package status complete=true
+    local -A installed=()
+    if states=$(dpkg-query -W -f='${Package} ${Status}\n' "${INSTALL_PACKAGES[@]}" 2>>"$LOG_FILE"); then
+        while read -r package status; do
+            case "$status" in
+                'install ok installed'|'hold ok installed') installed[$package]=1;;
+            esac
+        done <<< "$states"
+        for package in "${INSTALL_PACKAGES[@]}"; do
+            [[ ${installed[$package]+yes} ]] || complete=false
+        done
+        if [[ "$complete" = true ]]; then
+            result_ok "基础软件包已安装：${INSTALL_PACKAGES[*]}"
+            return 0
+        fi
+    fi
     step_info "安装基础软件包..."
-    DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y "${INSTALL_PACKAGES[@]}" >> "$LOG_FILE" 2>&1 || return 1
+    apt_install "${INSTALL_PACKAGES[@]}" || return 1
     result_ok "基础软件包安装完成：${INSTALL_PACKAGES[*]}"
 }
 
@@ -388,7 +416,9 @@ configure_hostname() {
             }
             END { print (!found ? "missing" : stale ? "stale" : "current") }
         ' "$hosts_file") || return 1
-        hostnamectl set-hostname "$final_hostname" >> "$LOG_FILE" 2>&1 || return 1
+        if [[ "$current_hostname" != "$final_hostname" ]]; then
+            hostnamectl set-hostname "$final_hostname" >> "$LOG_FILE" 2>&1 || return 1
+        fi
         if [[ "$hosts_state" = stale ]]; then
             sed -i -E "/^[[:space:]]*127\.0\.1\.1([[:space:]]|$)/ {
                 /^[[:space:]]*127\.0\.1\.1[[:space:]]+${final_hostname}([[:space:]#.]|$)/b
@@ -438,7 +468,7 @@ configure_time_sync() {
 
     if ! systemctl cat systemd-timesyncd >/dev/null 2>&1; then
         step_info "安装 systemd-timesyncd..."
-        DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y systemd-timesyncd >> "$LOG_FILE" 2>&1 || true
+        apt_install systemd-timesyncd || true
     fi
 
     systemctl unmask systemd-timesyncd >> "$LOG_FILE" 2>&1 || true
@@ -891,7 +921,7 @@ configure_dns() {
         return 1
     fi
     if ! command -v chattr >/dev/null 2>&1 || ! command -v lsattr >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y e2fsprogs >> "$LOG_FILE" 2>&1 || return 1
+        apt_install e2fsprogs || return 1
     fi
     if [[ -f "$resolv_file" && ! -L "$resolv_file" ]]; then
         if dns_is_immutable "$resolv_file"; then old_immutable=true
@@ -1130,7 +1160,7 @@ configure_ssh() {
     fi
     if [[ -n "$NEW_SSH_PORT" || -n "$NEW_SSH_PASSWORD" ]] && ! command -v sshd >/dev/null 2>&1; then
         step_info "安装 openssh-server..."
-        DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y openssh-server >> "$LOG_FILE" 2>&1 || return 1
+        apt_install openssh-server || return 1
     fi
 
     local ssh_backup="" ssh_unit="" ssh_dropin="/etc/ssh/sshd_config.d/99-vps-setup.conf"
@@ -1307,13 +1337,33 @@ configure_fail2ban() {
     local port_list original_state jail_file="/etc/fail2ban/jail.d/99-vps-setup.local" jail_tmp='' jail_backup
     port_list=$(ssh_listening_ports) || { result_warn "无法确认 SSH 实际监听端口，未修改 Fail2ban"; return 1; }
     original_state=$(fail2ban_service_state) || { result_warn "无法确认 Fail2ban 原服务状态，未修改"; return 1; }
-    jail_backup="${jail_file}.backup.$(date +%Y%m%d-%H%M%S).$$"
-    if [[ -e "$jail_file" || -L "$jail_file" ]]; then cp -a "$jail_file" "$jail_backup" || return 1; fi
+    local install_needed=false jail_changed=true
+    local desired="[sshd]
+# 永久封禁：输错 SSH 密码达到 maxretry 后，来源 IP 不会自动解封。
+bantime = -1
+findtime = 300
+maxretry = 3
+backend = systemd
+enabled = true
+port = ${port_list}"
+    if [[ "$original_state" = *:absent ]] || ! command -v fail2ban-client >/dev/null 2>&1; then
+        install_needed=true
+        apt_refresh || return 1
+    fi
+    if [[ -f "$jail_file" && ! -L "$jail_file" ]]; then
+        if cmp -s -- "$jail_file" - <<< "$desired"; then jail_changed=false
+        elif [[ $? -ne 1 ]]; then result_warn "无法比较 Fail2ban 配置，未修改"; return 1; fi
+    fi
+    jail_backup=''
+    if [[ ( "$jail_changed" = true || "$install_needed" = true ) && ( -e "$jail_file" || -L "$jail_file" ) ]]; then
+        jail_backup="${jail_file}.backup.$(date +%Y%m%d-%H%M%S).$$"
+        cp -a "$jail_file" "$jail_backup" || return 1
+    fi
     restore_fail2ban_jail() {
         local failed=false current wanted=${original_state%:*} boot=${original_state#*:}
-        if [[ -e "$jail_backup" || -L "$jail_backup" ]]; then
+        if [[ -n "$jail_backup" ]]; then
             cp -a --remove-destination -- "$jail_backup" "$jail_file" || failed=true
-        else
+        elif [[ "$jail_changed" = true ]]; then
             rm -f -- "$jail_file" || failed=true
         fi
         if [[ "$wanted" = active ]]; then
@@ -1335,54 +1385,49 @@ configure_fail2ban() {
         current=$(fail2ban_service_state) || failed=true
         [[ "$current" = "$wanted:$boot" ]] || failed=true
         if [[ "$failed" = true ]]; then
-            result_warn "Fail2ban 恢复不完整，请检查日志及原 jail 备份：$jail_backup"
+            result_warn "Fail2ban 恢复不完整，请检查日志${jail_backup:+及原 jail 备份：$jail_backup}"
             return 1
         fi
-        rm -f -- "$jail_backup"
+        [[ -z "$jail_backup" ]] || rm -f -- "$jail_backup"
     }
     apply_fail2ban() {
-        if [[ "$original_state" = *:absent ]] || ! command -v fail2ban-client >/dev/null 2>&1; then
+        local attempt current
+        if [[ "$install_needed" = true ]]; then
             step_info "安装 Fail2ban..."
             service_touched=true
-            DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" install -y fail2ban >> "$LOG_FILE" 2>&1 || return 1
+            apt_install fail2ban || return 1
         fi
         [[ "$signal_rc" -eq 0 ]] || return 1
-        mkdir -p "${jail_file%/*}" || return 1
-        jail_tmp=$(mktemp "${jail_file}.vps-setup.XXXXXX") || return 1
-        cat > "$jail_tmp" << EOF || return 1
-[sshd]
-# 永久封禁：输错 SSH 密码达到 maxretry 后，来源 IP 不会自动解封。
-bantime = -1
-findtime = 300
-maxretry = 3
-backend = systemd
-enabled = true
-port = ${port_list}
-EOF
-
-        [[ "$signal_rc" -eq 0 ]] || return 1
-        mv -fT -- "$jail_tmp" "$jail_file" || return 1
+        if [[ "$jail_changed" = true ]]; then
+            mkdir -p "${jail_file%/*}" || return 1
+            jail_tmp=$(mktemp "${jail_file}.vps-setup.XXXXXX") || return 1
+            printf '%s\n' "$desired" > "$jail_tmp" || return 1
+            [[ "$signal_rc" -eq 0 ]] || return 1
+            mv -fT -- "$jail_tmp" "$jail_file" || return 1
+        fi
         [[ "$signal_rc" -eq 0 ]] || return 1
         fail2ban-client -t >> "$LOG_FILE" 2>&1 || return 1
         [[ "$signal_rc" -eq 0 ]] || return 1
-        service_touched=true
-        systemctl restart fail2ban >> "$LOG_FILE" 2>&1 || return 1
-        local attempt current
-        for attempt in 1 2 3 4 5; do
+        # Identical bytes alone do not establish a working jail or current ports.
+        if [[ "$jail_changed" = true || "$install_needed" = true || "$original_state" != active:* ]] ||
+           ! verify_sshd_jail; then
             [[ "$signal_rc" -eq 0 ]] || return 1
-            if systemctl is-active --quiet fail2ban && verify_sshd_jail; then
-                current=$(fail2ban_service_state) || return 1
+            service_touched=true
+            systemctl restart fail2ban >> "$LOG_FILE" 2>&1 || return 1
+            for attempt in 1 2 3 4 5; do
                 [[ "$signal_rc" -eq 0 ]] || return 1
-                if [[ "$current" != active:enabled ]]; then
-                    systemctl enable fail2ban >> "$LOG_FILE" 2>&1 || return 1
-                    current=$(fail2ban_service_state) || return 1
-                fi
-                [[ "$current" = active:enabled ]] || return 1
-                return 0
-            fi
-            if [[ "$attempt" -lt 5 ]]; then sleep 1; fi
-        done
-        return 1
+                if verify_sshd_jail; then break; fi
+                [[ "$attempt" -lt 5 ]] || return 1
+                sleep 1
+            done
+        fi
+        current=$(fail2ban_service_state) || return 1
+        [[ "$signal_rc" -eq 0 && "$current" = active:* ]] || return 1
+        if [[ "$current" != active:enabled ]]; then
+            systemctl enable fail2ban >> "$LOG_FILE" 2>&1 || return 1
+            current=$(fail2ban_service_state) || return 1
+        fi
+        [[ "$current" = active:enabled ]]
     }
     verify_sshd_jail() {
         local actual actions action found=false
@@ -1434,13 +1479,14 @@ EOF
     restore_signal_traps "$saved_signals"
     [[ "$signal_rc" -eq 0 ]] || return "$signal_rc"
     [[ "$failed" = false ]] || return 1
-    rm -f -- "$jail_backup" || return 1
+    [[ -z "$jail_backup" ]] || rm -f -- "$jail_backup" || return 1
     result_ok "Fail2ban 已启动，保护 SSH 端口：${port_list}；5 分钟内失败 3 次永久封禁"
 }
 
 system_update() {
     section_header "10" "系统更新与清理"
     if [[ "$UPGRADE_SYSTEM" = true ]]; then
+        apt_refresh || return 1
         step_info "系统升级..."
         DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK_WAIT[@]}" full-upgrade -y -o Dpkg::Options::="--force-confold" >> "$LOG_FILE" 2>&1 || return 1
         result_ok "系统升级完成"

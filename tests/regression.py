@@ -31,6 +31,8 @@ resolved_load() {
     fi
 }
 APT_LOCK_WAIT=()
+APT_UPDATED=false
+dpkg-query() { return 1; }
 apt-get() { printf 'apt %s\n' "$*" >> "$ROOT/calls"; }
 systemctl() {
     printf 'systemctl %s\n' "$*" >> "$ROOT/calls"
@@ -85,7 +87,7 @@ class Regression(unittest.TestCase):
     def run_shell(self, names, body, interactive_input=None, expected_returncode=0):
         if 'configure_hostname' in names or 'parse_args' in names:
             names = ['valid_hostname', *names]
-        names = ['restore_signal_traps', *names]
+        names = ['restore_signal_traps', 'apt_refresh', 'apt_install', *names]
         if 'configure_ssh' in names or 'configure_fail2ban' in names:
             names = [n for n in names if not n.startswith('ssh_')] + [n for n in FUNCTIONS if n.startswith('ssh_')]
         if 'configure_fail2ban' in names and 'fail2ban_service_state' in FUNCTIONS:
@@ -166,6 +168,55 @@ fail2ban-client() {
                                         body + '\nif configure_fail2ban; then exit 9; fi\n')
                 self.assertNotIn('OK Fail2ban', output)
                 self.assertEqual(owned.read_text(), '# original\n')
+
+    def test_fail2ban_repeat_checks_policy_without_replacing_or_restarting(self):
+        body = self.setup_fail2ban().replace('fail2ban-client() {', r'''fail2ban-client() {
+    printf '%s\n' "$*" >> "$ROOT/client-calls"''')
+        self.run_shell(['valid_ssh_port', 'configure_fail2ban'], body + r'''
+configure_fail2ban
+jail="$ROOT/etc/fail2ban/jail.d/99-vps-setup.local"
+touch -d @1 "$jail"
+: > "$ROOT/calls"
+: > "$ROOT/client-calls"
+cp() { return 99; }
+configure_fail2ban
+[[ $(stat -c %Y "$jail") = 1 ]]
+grep -Fx -- -t "$ROOT/client-calls"
+grep -Fx 'get sshd journalmatch' "$ROOT/client-calls"
+grep -E '^get sshd action .* port$' "$ROOT/client-calls"
+if grep -E '^(apt |systemctl (enable|disable|start|stop|restart) )' "$ROOT/calls"; then exit 9; fi
+# A broken merged configuration must still fail without deleting the unchanged jail.
+printf 'invalid syntax\n' > "$ROOT/etc/fail2ban/jail.d/zz-invalid.local"
+if configure_fail2ban; then exit 9; fi
+[[ $(stat -c %Y "$jail") = 1 ]]
+if grep -q '^systemctl restart' "$ROOT/calls"; then exit 9; fi
+''')
+
+    def test_fail2ban_repeat_repairs_runtime_and_boot_drift(self):
+        body = self.setup_fail2ban().replace('*) python3', '''get) if [[ "$2 $3" = 'sshd maxretry' && -e "$ROOT/drift" ]]; then
+                rm "$ROOT/drift"; printf '9\\n'; return 0; fi
+            python3 'RUNTIME' "$ROOT/etc/fail2ban" "$@" ;;
+        *) python3'''.replace('RUNTIME', str(REPO / 'tests/fail2ban-runtime.py')))
+        self.run_shell(['valid_ssh_port', 'configure_fail2ban'], body + r'''
+configure_fail2ban
+jail="$ROOT/etc/fail2ban/jail.d/99-vps-setup.local"
+touch -d @1 "$jail"
+: > "$ROOT/calls"
+touch "$ROOT/drift"
+configure_fail2ban
+[[ ! -e "$ROOT/drift" && $(grep -c '^systemctl restart fail2ban$' "$ROOT/calls") = 1 ]]
+F2B_BOOT=disabled
+configure_fail2ban
+[[ "$F2B_BOOT" = enabled && $(grep -c '^systemctl restart fail2ban$' "$ROOT/calls") = 1 ]]
+F2B_ACTIVE=inactive F2B_BOOT=disabled
+configure_fail2ban
+[[ "$F2B_ACTIVE:$F2B_BOOT" = active:enabled && $(stat -c %Y "$jail") = 1 ]]
+[[ $(grep -c '^systemctl restart fail2ban$' "$ROOT/calls") = 2 ]]
+printf '# stale\n' > "$jail"
+configure_fail2ban
+grep -Fx 'port = 22,2222' "$jail"
+[[ $(grep -c '^systemctl restart fail2ban$' "$ROOT/calls") = 3 ]]
+''')
 
     def test_fail2ban_other_jail_unchanged(self):
         body = self.setup_fail2ban()
@@ -544,7 +595,7 @@ if configure_fail2ban; then exit 9; fi
 F2B_LOAD=not-found F2B_ACTIVE=inactive F2B_BOOT=''
 apt-get() {
     printf 'apt %s\n' "$*" >> "$ROOT/calls"
-    F2B_LOAD=loaded F2B_ACTIVE=active F2B_BOOT=enabled
+    if [[ "$1" = install ]]; then F2B_LOAD=loaded F2B_ACTIVE=active F2B_BOOT=enabled; fi
 }
 if configure_fail2ban; then exit 9; fi
 [[ "$F2B_ACTIVE:$F2B_BOOT" = inactive:disabled ]]
@@ -634,6 +685,44 @@ ip() {
 has_ipv6
 ''')
         self.run_shell(['has_ipv6'], 'ip() { return 0; }\nif has_ipv6; then exit 9; fi\n')
+
+    def test_packages_skip_only_a_complete_installed_set(self):
+        self.run_shell(['install_packages', 'system_update'], r'''
+INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
+UPGRADE_SYSTEM=true CLEAN_SYSTEM=false
+dpkg-query() {
+    printf '%s\n' "$*" >> "$ROOT/queries"
+    if [[ "$probe" = complete ]]; then
+        command dpkg-query --admindir="$ROOT/db" "$@"
+        return
+    fi
+    printf '%s install ok installed\n' sudo curl wget ca-certificates
+    case "$probe" in
+        partial) printf 'iproute2 install ok installed\n'; return 1;;
+        wrong) printf 'other install ok installed\n';;
+        broken) printf 'iproute2 install ok unpacked\n';;
+    esac
+}
+mkdir "$ROOT/db"
+for pkg in "${INSTALL_PACKAGES[@]}"; do
+    want=install
+    [[ "$pkg" != iproute2 ]] || want=hold
+    printf 'Package: %s\nStatus: %s ok installed\nArchitecture: all\nVersion: 1\nMaintainer: Test\nDescription: test\n\n' "$pkg" "$want"
+done > "$ROOT/db/status"
+probe=complete
+install_packages
+[[ ! -s "$ROOT/calls" && $(wc -l < "$ROOT/queries") = 1 ]]
+system_update
+[[ $(< "$ROOT/calls") = $'apt update -qq\napt full-upgrade -y -o Dpkg::Options::=--force-confold' ]]
+for probe in partial wrong broken; do
+    : > "$ROOT/calls"
+    APT_UPDATED=false
+    install_packages
+    system_update
+    [[ $(grep -c '^apt update -qq$' "$ROOT/calls") = 1 ]]
+    grep -Fx 'apt install -y sudo curl wget ca-certificates iproute2' "$ROOT/calls"
+done
+''')
 
     def test_packages_install_network_inspection_dependency(self):
         defaults = re.search(r'^INSTALL_PACKAGES=\([^\n]+\)$', SOURCE, re.M)
@@ -729,7 +818,7 @@ configure_hostname
 ''')
         self.assertEqual(hosts.read_text(), '127.0.1.1\tnew-host service-alias # keep\n127.0.1.10 other\n')
         self.assertEqual((self.root / 'calls').read_text().splitlines(),
-                         ['hostnamectl', 'hosts write attempted', 'hostnamectl', 'hostnamectl'])
+                         ['hostnamectl', 'hosts write attempted'])
         self.assertEqual(output.count('OK 主机名设为: new-host'), 2)
 
     def test_hostname_repeat_preserves_current_fqdn_mapping(self):
@@ -1068,10 +1157,11 @@ APT_LOCK_WAIT=(-o DPkg::Lock::Timeout=600)
 system_update
 ''')
                 calls = (self.root / 'calls').read_text().splitlines()
-                self.assertEqual(len(calls), int(upgrade) + 2 * int(cleanup))
+                self.assertEqual(len(calls), 2 * int(upgrade) + 2 * int(cleanup))
                 if not upgrade and not cleanup:
                     self.assertIn('跳过', output)
                 if upgrade:
+                    self.assertEqual(calls[0], 'apt -o DPkg::Lock::Timeout=600 update -qq')
                     self.assertIn('apt -o DPkg::Lock::Timeout=600 full-upgrade -y -o Dpkg::Options::=--force-confold', calls)
 
     def test_time_sync_missing_provider_fallback_and_failure_warning(self):

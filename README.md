@@ -1,6 +1,6 @@
 # VPS 一键初始化设置脚本
 
-版本：`v26.12.18`
+版本：`v26.12.22`
 
 ## VPS 初始化
 
@@ -11,6 +11,8 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main
 ```
 
 配置基础工具、时间同步、BBR、Swap、DNS 和 SSH 防护。默认锁定 DNS，阻止 DHCP/VPN 自动更新 DNS；Swap 总量不符时会替换现有 Swap（含分区）。修改 SSH 端口前先放行防火墙和安全组，并保留原连接。
+
+重复运行时，基础包齐全则跳过基础包安装；其他组件需安装或指定 `--upgrade` 时仍会更新软件包列表。主机名相同时仍核对 `/etc/hosts`，Fail2ban 配置和运行策略均符合目标时不重启。
 
 参数：`bash install.sh --help`。日志：`/var/log/vps-init-*.log`。
 

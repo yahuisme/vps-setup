@@ -91,7 +91,7 @@ class Transactions(unittest.TestCase):
     def run_case(self, names, body):
         source = (REPO/'install.sh').read_text()
         funcs = dict(re.findall(r'^([a-z_][a-z_0-9]*)\(\) \{\n(.*?^\})', source, re.M|re.S))
-        names = ['restore_signal_traps', *names]
+        names = ['restore_signal_traps', 'apt_refresh', 'apt_install', *names]
         if 'configure_dns' in names:
             names = [n for n in funcs if n.startswith('dns_')] + names
         if {'configure_ssh', 'configure_fail2ban'}.intersection(names):
@@ -412,6 +412,7 @@ configure_ssh
         out = self.run_case(['valid_ssh_port', 'configure_fail2ban'], r'''
 ssh_listening_ports() { printf '22\n'; }
 apt-get() {
+    [[ "$1" = install ]] || return 0
     touch "$ROOT/installed" "$ROOT/running" "$ROOT/enabled"
     kill -INT "$BASHPID"
     return 130
