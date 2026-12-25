@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.22
+# 版本: v26.12.25
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.22"
+SCRIPT_VERSION="v26.12.25"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -360,8 +360,9 @@ apt_install() {
 
 install_packages() {
     section_header "1" "软件包安装"
-    local states package status complete=true
+    local states package status
     local -A installed=()
+    local -a missing=()
     if states=$(dpkg-query -W -f='${Package} ${Status}\n' "${INSTALL_PACKAGES[@]}" 2>>"$LOG_FILE"); then
         while read -r package status; do
             case "$status" in
@@ -369,15 +370,18 @@ install_packages() {
             esac
         done <<< "$states"
         for package in "${INSTALL_PACKAGES[@]}"; do
-            [[ ${installed[$package]+yes} ]] || complete=false
+            [[ ${installed[$package]+yes} ]] || missing+=("$package")
         done
-        if [[ "$complete" = true ]]; then
+        if (( ! ${#missing[@]} )); then
             result_ok "基础软件包已安装：${INSTALL_PACKAGES[*]}"
             return 0
         fi
+    else
+        # dpkg-query also returns nonzero for unknown packages. Let APT resolve them.
+        missing=("${INSTALL_PACKAGES[@]}")
     fi
-    step_info "安装基础软件包..."
-    apt_install "${INSTALL_PACKAGES[@]}" || return 1
+    step_info "补齐基础软件包..."
+    apt_install --no-upgrade "${missing[@]}" || return 1
     result_ok "基础软件包安装完成：${INSTALL_PACKAGES[*]}"
 }
 

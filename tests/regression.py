@@ -720,7 +720,11 @@ for probe in partial wrong broken; do
     install_packages
     system_update
     [[ $(grep -c '^apt update -qq$' "$ROOT/calls") = 1 ]]
-    grep -Fx 'apt install -y sudo curl wget ca-certificates iproute2' "$ROOT/calls"
+    if [[ $probe == partial ]]; then
+        grep -Fx 'apt install -y --no-upgrade sudo curl wget ca-certificates iproute2' "$ROOT/calls"
+    else
+        grep -Fx 'apt install -y --no-upgrade iproute2' "$ROOT/calls"
+    fi
 done
 ''')
 
