@@ -102,6 +102,7 @@ class Regression(unittest.TestCase):
             code = code.replace(' < /dev/tty', '')
         fixture = self.root / 'fixture.sh'
         fixture.write_text(COMMON + f"ROOT='{self.root}'\nLOG_FILE='{self.root}/log'\n" + code + '\n' + body)
+        subprocess.run(['bash', '-n', str(fixture)], check=True)
         out = subprocess.run(['bash', str(fixture)], capture_output=True, text=True, input=interactive_input,
                              env={**os.environ, 'TMPDIR': str(self.root / 'tmp')})
         self.assertEqual(out.returncode, expected_returncode, out.stdout + out.stderr + ((self.root / 'log').read_text() if (self.root / 'log').exists() else ''))
@@ -900,6 +901,16 @@ swapoff() { exit 87; }
 configure_swap
 ''')
         self.assertIn('现有 Swap 与目标一致（512MB）', output)
+
+    def test_swap_auto_requires_valid_memory_before_replacement(self):
+        for data in ('', 'MemTotal: invalid kB', 'MemTotal: 0 kB', 'MemTotal: 1048576x kB'):
+            with self.subTest(data=data):
+                (self.root / 'proc/meminfo').write_text(data + '\n')
+                output = self.run_shell(SWAP, r"""SWAP_SIZE_MB=auto
+swapon() { printf '/dev/mock 536866816\n'; }
+if configure_swap; then exit 9; fi
+""")
+                self.assertIn('内存', output)
 
     def test_swap_auto_tiers(self):
         for mem, target in [(256, 512), (512, 512), (513, 1024), (1024, 1024), (1025, 2048), (4096, 2048), (16384, 2048)]:

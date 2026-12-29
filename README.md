@@ -1,6 +1,6 @@
 # VPS 一键初始化设置脚本
 
-版本：`v26.12.25`
+版本：`v26.12.29`
 
 本仓库提供两个独立脚本。只需端口转发时，直接使用 [nftables IPv4 端口转发](#nftables-ipv4-端口转发)，无需初始化 VPS。
 
@@ -11,7 +11,7 @@
 脚本配置基础工具、时间同步、BBR、Swap、DNS 和 SSH 防护。运行前请检查：
 
 - **SSH**：修改端口前先放行防火墙和安全组，保留原连接，确认新端口可以登录后再断开。
-- **DNS**：默认锁定 DNS，阻止 DHCP/VPN 自动更新解析服务器。
+- **DNS**：默认停用 systemd-resolved 并锁定 DNS，阻止 DHCP/VPN 自动更新解析服务器，可能影响内网域名。
 - **Swap**：总量与目标不符时会替换现有 Swap（含分区）。请先记录原布局。
 
 ```bash
@@ -24,11 +24,11 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main
 
 ## nftables IPv4 端口转发
 
-版本：`v26.12.18`
+版本：`v26.12.29`
 
 建议使用 Debian 11+ 或 Ubuntu 22.04 及更新的 LTS 版本。需要 **root** 权限、Bash、systemd、`curl`、`nftables` 和 `iproute2`。
 
-添加转发规则会启用 IPv4 转发，默认同时转发 TCP 和 UDP，规则随系统启动加载。云公网 NAT 环境下，请填写 VPS 网卡上的 IPv4 地址，并自行放行入口端口和 `FORWARD` 流量。
+添加转发规则会启用 IPv4 转发，默认同时转发 TCP 和 UDP，规则随系统启动加载。云公网 NAT 环境下，请填写 VPS 网卡上的 IPv4 地址，并在安全组和防火墙放行入口端口及所需的 `FORWARD` 流量。删除最后一条规则不会关闭 IPv4 转发。
 
 ```bash
 curl -fsSLo nft-forward.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main/nft-forward.sh && bash nft-forward.sh

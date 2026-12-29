@@ -102,6 +102,7 @@ class Transactions(unittest.TestCase):
         (self.root/'state.json').write_text(json.dumps(self.state))
         fixture = self.root/'fixture.sh'
         fixture.write_text(reg.COMMON+f"\nexport ROOT='{self.root}'\nLOG_FILE='$ROOT/log'\n".replace("LOG_FILE='$ROOT/log'", 'LOG_FILE="$ROOT/log"')+code+'\n'+SWAP_MOCK+body)
+        subprocess.run(['bash', '-n', str(fixture)], check=True)
         out = subprocess.run(['bash', str(fixture)], capture_output=True, text=True, timeout=20,
                              env={**os.environ, 'TMPDIR': str(self.root/'tmp')})
         (self.root/'stdout.log').write_text(out.stdout)
@@ -350,6 +351,99 @@ configure_swap
         self.assertEqual(boot.read_bytes(), original)
         self.assertEqual(boot.stat().st_mode & 0o777, 0o640)
         self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
+
+    def test_swap_drift_between_samples_stops_before_any_swapoff(self):
+        for change in ('activate', 'deactivate', 'replace'):
+            with self.subTest(change=change):
+                swap = self.root / 'swapfile'
+                if change != 'activate':
+                    swap.write_text('old')
+                out = self.run_case(reg.SWAP, f'CHANGE={change}\n' + r'''
+SWAP_SIZE_MB=512
+swapon() {
+    case $1 in
+        --show=NAME,SIZE)
+            printf '/dev/mock 1048576\n'
+            if [[ $CHANGE != activate ]]; then printf '%s 1048576\n' "$ROOT/swapfile"; fi ;;
+        --show=NAME,PRIO)
+            touch "$ROOT/sampled-$CHANGE"
+            printf '/dev/mock -3\n'
+            if [[ $CHANGE != deactivate ]]; then
+                printf 'external' > "$ROOT/new"
+                mv "$ROOT/new" "$ROOT/swapfile"
+                printf '%s -2\n' "$ROOT/swapfile"
+            fi ;;
+        *) exit 88 ;;
+    esac
+}
+swapoff() { exit 87; }
+configure_swap
+''')
+                self.assertTrue((self.root / f'sampled-{change}').exists())
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(swap.read_text(), 'old' if change == 'deactivate' else 'external')
+                self.assertEqual((self.root / 'etc/fstab').read_text(), '# original\n')
+
+    def test_swap_preserves_file_created_during_swapoff(self):
+        self.state['active'] = [['/dev/mock', -2, '']]
+        for size in (0, 512):
+            with self.subTest(size=size):
+                swap = self.root / 'swapfile'
+                swap.unlink(missing_ok=True)
+                out = self.run_case(reg.SWAP, f'SWAP_SIZE_MB={size}\n' + r"""
+swapoff() {
+    python3 "$ROOT/mock.py" swapoff "$@" || return 1
+    printf 'external' > "$ROOT/swapfile"
+}
+configure_swap
+""")
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(swap.read_text(), 'external')
+                self.assertEqual((self.root / 'etc/fstab').read_text(), '# original\n')
+                self.assertEqual(json.loads((self.root / 'state.json').read_text())['active'], self.state['active'])
+
+    def test_swap_does_not_reactivate_a_substituted_file(self):
+        swap = self.root / 'swapfile'
+        for status in (0, 1):
+            with self.subTest(status=status):
+                swap.write_text('old')
+                self.state['active'] = [[str(swap), -2, '']]
+                out = self.run_case(reg.SWAP, f'STATUS={status}\n' + r"""
+SWAP_SIZE_MB=512
+swapoff() {
+    python3 "$ROOT/mock.py" swapoff "$@" || return 1
+    mv "$1" "$ROOT/moved"
+    printf 'external' > "$1"
+    return "$STATUS"
+}
+configure_swap
+""")
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(swap.read_text(), 'external')
+                self.assertEqual((self.root / 'moved').read_text(), 'old')
+                self.assertNotIn(f'swapon {swap}', (self.root / 'calls').read_text())
+                self.assertIn('恢复不完整', out.stdout)
+
+    def test_swap_activation_failure_does_not_unlink_an_external_file(self):
+        swap = self.root / 'swapfile'
+        swap.write_text('old')
+        self.state['active'] = [[str(swap), -2, '']]
+        out = self.run_case(reg.SWAP, r"""
+SWAP_SIZE_MB=512
+swapon() {
+    if [[ $1 == --show=* ]]; then python3 "$ROOT/mock.py" swapon "$@"; return; fi
+    [[ ! -e $ROOT/moved ]] || return 1
+    mv "$1" "$ROOT/moved"
+    printf 'external' > "$1"
+    return 1
+}
+configure_swap
+""")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(swap.read_text(), 'external')
+        self.assertEqual((self.root / 'calls').read_text().count(f'swapoff {swap}\n'), 1)
+        self.assertEqual([p.read_text() for p in self.root.glob('swapfile.backup.*/swapfile')], ['old'])
+        self.assertIn('恢复不完整', out.stdout)
 
     def test_swap_preserves_concurrent_fstab_edit(self):
         self.state['active'] = [['/dev/mock', -2, '']]

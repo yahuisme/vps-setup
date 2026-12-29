@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
-# 版本: v26.12.18
+# 版本: v26.12.29
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
-SCRIPT_VERSION="v26.12.18"
+SCRIPT_VERSION="v26.12.29"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -230,10 +230,11 @@ apply_rules() (
     if [[ $action == add ]]; then
         forward=$(sysctl -n net.ipv4.ip_forward) || die '无法读取 IPv4 转发状态。'
         [[ $forward == 0 || $forward == 1 ]] || die 'IPv4 转发状态未知。'
-        # A healthy repeat must not replace the file or reset live counters.
-        if (( unchanged )) && [[ $forward == 1 ]] && table_matches 2>/dev/null; then return 0; fi
     fi
-    if [[ -e $RULES ]]; then
+    if (( unchanged )); then
+        # Repair only runtime drift; a switch-only repair preserves counters.
+        if table_matches 2>/dev/null; then input=''; fi
+    elif [[ -e $RULES ]]; then
         ln -T -- "$RULES" "$stage/previous" || die '无法备份原规则。'
         if (( ${#rows[@]} )); then
             mv -fT -- "$input" "$RULES" || die '无法保存规则。'
@@ -244,12 +245,16 @@ apply_rules() (
     else
         ln -T -- "$input" "$RULES" || die '无法保存新规则。'
     fi
-    restore_file=1
-    nft -f "$input" || die '加载规则失败；保留原有内核规则，并尝试恢复保存的配置。'
+    if (( ! unchanged )); then restore_file=1; fi
+    if [[ -n $input ]]; then
+        nft -f "$input" || die '加载规则失败；保留原有内核规则，并尝试恢复保存的配置。'
+    fi
     # Toggling ip_forward also changes per-interface IPv4 settings. Never do
     # so for a failed nft transaction or when merely removing a mapping.
     trap - EXIT
-    rm -f -- "$stage/previous" || die '规则已生效，但无法删除旧配置备份。'
+    if [[ -e $stage/previous ]]; then
+        rm -f -- "$stage/previous" || die '规则已生效，但无法删除旧配置备份。'
+    fi
     if [[ $forward == 0 ]]; then
         sysctl -w net.ipv4.ip_forward=1 >/dev/null ||
             die '规则已加载并保存，但无法启用 IPv4 转发；请检查 net.ipv4.ip_forward 后重试。'

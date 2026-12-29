@@ -8,7 +8,7 @@
 
 ```bash
 /opt/test-tools/bin/run-bounded-test /opt/test-tools/run-in-repo "$PWD" \
-  /bin/bash -ec 'for file in install.sh tests/bbr-transaction.sh; do bash -n "$file"; done; shellcheck -S warning install.sh tests/bbr-transaction.sh; python3 tests/regression.py; python3 tests/test_transactions.py; bash tests/bbr-transaction.sh'
+  /bin/bash -ec 'for file in install.sh nft-forward.sh tests/bbr-transaction.sh; do bash -n "$file"; done; shellcheck -S warning install.sh nft-forward.sh tests/bbr-transaction.sh; python3 tests/test_nft_forward_list.py; python3 tests/regression.py; python3 tests/test_transactions.py; bash tests/bbr-transaction.sh'
 ```
 
 也可使用 `hermes-vps-audit.slice`；须确认所有测试位于同一个有上限的 slice（≤4 GiB、Swap=0），并将私有 `TMPDIR` 显式传给 transient service。测试最多两个任务并行。
@@ -24,6 +24,6 @@
 /opt/test-tools/bin/run-bounded-test unshare --net /opt/test-tools/run-in-repo "$PWD" python3 tests/nft-forward.py
 ```
 
-`test_nft_forward_list.py` 使用提取的函数和只读 mock，单独覆盖查询失败与转发开关的提示。
+`test_nft_forward_list.py` 使用提取的函数和 mock，验证查询失败提示、重复添加时只修复偏差，不操作真实网络。
 
 这些结果不等于在真实 VPS 上完成初始化，也不证明重启、DHCP 更新、真实防火墙封禁或断电恢复。已匹配源码/依赖身份的通过证据可复用；只补跑变更影响、失败或缺失的检查。

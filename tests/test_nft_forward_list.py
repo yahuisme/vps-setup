@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check relay list diagnostics with extracted functions and read-only mocks."""
+"""Check relay diagnostics and repairs with extracted functions and mocked system calls."""
 import os
 from pathlib import Path
 import re
@@ -12,7 +12,7 @@ SOURCE = (Path(__file__).resolve().parents[1] / 'nft-forward.sh').read_text()
 
 
 def extract(name):
-    block = re.search(r'^' + name + r'\(\) \{(?:[^\n]*\}|\n.*?^\})', SOURCE, re.M | re.S)
+    block = re.search(r'^' + name + r'\(\) (?:\{(?:[^\n]*\}|\n.*?^\})|\(\n.*?^\))', SOURCE, re.M | re.S)
     assert block is not None, name
     return block[0]
 
@@ -25,6 +25,7 @@ UNIT=vps-setup-nft-forward.service
 rows=()
 if [[ $SAVED = yes ]]; then rows=('192.0.2.10 40001 198.51.100.10 41001 both'); fi
 nft() {
+    if [[ $1 == -f ]]; then echo load >> calls; return 0; fi
     if [[ "$*" = "-s list table ip $TABLE" ]]; then
         [[ $TABLE_STATE != unreadable ]] || return 7
         printf '%s\n' "table ip $TABLE {" '    chain prerouting {' \
@@ -47,12 +48,12 @@ nft() {
     if [[ $TABLE_STATE != missing ]]; then echo "table ip $TABLE"; fi
 }
 sysctl() {
+    if [[ $* == '-w net.ipv4.ip_forward=1' ]]; then echo enable >> calls; return 0; fi
     [[ "$*" = '-n net.ipv4.ip_forward' ]] || return 99
     echo sysctl >> calls
     if [[ $FORWARD = error ]]; then echo 1; return 7; fi
     printf '%s\n' "$FORWARD"
 }
-list_rules
 '''
 
 
@@ -60,7 +61,8 @@ class RelayListTests(unittest.TestCase):
     def check_list(self, *, saved='yes', table='present', forward='1'):
         with tempfile.TemporaryDirectory(prefix='relay-list-') as tmp:
             fixture = Path(tmp) / 'list.sh'
-            fixture.write_text(FUNCTIONS + '\n' + SETUP)
+            fixture.write_text(FUNCTIONS + '\n' + SETUP + 'list_rules\n')
+            subprocess.run(['bash', '-n', str(fixture)], check=True)
             result = subprocess.run(['bash', str(fixture)], cwd=tmp, text=True,
                                     capture_output=True, timeout=5,
                                     env={**os.environ, 'SAVED': saved, 'TABLE_STATE': table, 'FORWARD': forward})
@@ -91,6 +93,29 @@ class RelayListTests(unittest.TestCase):
             self.assertIn('规则不完整', warning)
             self.assertIn('systemctl start vps-setup-nft-forward.service', warning)
             self.assertNotIn('sysctl', calls)
+
+    def test_repeat_repairs_only_drift_without_replacing_saved_rules(self):
+        functions = '\n'.join(map(extract, ('die', 'rollback', 'apply_rules')))
+        for state, forward, expected in (('present', '1', []), ('present', '0', ['enable']),
+                                         ('partial', '0', ['load', 'enable'])):
+            with self.subTest(state=state, forward=forward), tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / 'repeat.sh'
+                fixture.write_text(FUNCTIONS + '\n' + functions + '\n' + SETUP + r"""
+RULES=$PWD/saved
+stage=$PWD
+unchanged=1
+render_table > saved
+cp saved next
+ln saved original
+apply_rules add
+[[ saved -ef original ]]
+""")
+                subprocess.run(['bash', '-n', str(fixture)], check=True)
+                result = subprocess.run(['bash', str(fixture)], cwd=tmp, text=True, capture_output=True,
+                                        timeout=5, env={**os.environ, 'SAVED': 'yes',
+                                                        'TABLE_STATE': state, 'FORWARD': forward})
+                self.assertEqual((Path(tmp) / 'calls').read_text().splitlines(), ['sysctl', *expected])
+                self.assertEqual(result.returncode, 0, result)
 
     def test_controls(self):
         self.assertEqual(self.check_list(saved='no'), ('', []))

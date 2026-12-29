@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.25
+# 版本: v26.12.29
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.25"
+SCRIPT_VERSION="v26.12.29"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -504,7 +504,7 @@ configure_bbr() {
     section_header "5" "BBR 配置"
     local config_file="/etc/sysctl.d/99-bbr.conf" target=cubic backup config_target
     local file resolved dir key value keys="" i tmp="" runtime_started=false retain_backup=false
-    local -a files=() changed=() runtime=()
+    local -a files=() changed=() runtime=() published=()
     local -A seen=()
     if [[ "$ENABLE_BBR" = true ]]; then
         is_kernel_version_ge "4.9" || { result_warn "内核需要 4.9+，未修改 BBR"; return 1; }
@@ -563,21 +563,25 @@ configure_bbr() {
                 cat "$backup/target" > "$backup/new.$i" || return 1
             fi
             if [[ -f "$resolved" ]]; then
-                if [[ "$resolved" = "$config_target" ]]; then
-                    bbr_filter "$keys" "$resolved" replace >> "$backup/new.$i" || return 1
-                else
-                    bbr_filter "$keys" "$resolved" >> "$backup/new.$i" || return 1
-                fi
-                if cmp -s -- "$resolved" "$backup/new.$i"; then
-                    rm -f -- "$backup/new.$i" || return 1
+                # Generate and validate against the same snapshot, even if filtering races an edit.
+                cp -a -- "$resolved" "$backup/old.$i" || return 1
+                local mode=comment
+                if [[ "$resolved" = "$config_target" ]]; then mode=replace; fi
+                bbr_filter "$keys" "$backup/old.$i" "$mode" >> "$backup/new.$i" || return 1
+                if cmp -s -- "$backup/old.$i" "$backup/new.$i"; then
+                    rm -f -- "$backup/old.$i" "$backup/new.$i" || return 1
                     continue
                 fi
-                cp -a -- "$resolved" "$backup/old.$i" || return 1
                 retain_backup=true
             fi
             files+=("$resolved")
             printf '%s\n' "$resolved" >> "$backup/paths" || return 1
         done
+    }
+    bbr_matches() {
+        local path=${files[$1]}
+        [[ ! -L $path && -f $path && $(stat -c '%d:%i:%f:%u:%g:%y' -- "$path") == "${published[$1]}" ]] &&
+            cmp -s -- "$backup/new.$1" "$path"
     }
     bbr_apply() {
         for i in "${!files[@]}"; do
@@ -590,14 +594,23 @@ configure_bbr() {
                 chmod 644 "$tmp" || return 1
             fi
             cat "$backup/new.$i" > "$tmp" || return 1
-            # Track before rename: even a failed/partially completed operation must be recovered.
+            published[i]=$(stat -c '%d:%i:%f:%u:%g:%y' -- "$tmp") || return 1
+            # Only roll back a completed rename, including one interrupted after publication.
+            local replace=-nT
+            if [[ -f "$backup/old.$i" ]]; then
+                [[ -f $file && ! -L $file ]] && cmp -s -- "$backup/old.$i" "$file" || return 1
+                replace=-fT
+            fi
+            if ! mv "$replace" -- "$tmp" "$file" || [[ -e $tmp ]]; then
+                [[ -e $tmp ]] || changed+=("$i")
+                return 1
+            fi
             changed+=("$i")
-            mv -fT -- "$tmp" "$file" || return 1
             tmp=""
             [[ "$signal_rc" -eq 0 ]] || return 1
         done
         for i in "${!files[@]}"; do
-            cmp -s -- "$backup/new.$i" "${files[$i]}" || return 1
+            bbr_matches "$i" || return 1
         done
         runtime_started=true
         # Apply only generated assignments, never unrelated settings in another file.
@@ -619,7 +632,10 @@ configure_bbr() {
         local restore_failed=false
         [[ -z "$tmp" ]] || rm -f -- "$tmp" || restore_failed=true
         for i in "${changed[@]}"; do
-            if [[ -f "$backup/old.$i" ]]; then
+            if ! bbr_matches "$i"; then
+                result_warn "配置已变更或无法确认，未回滚：${files[i]}"
+                restore_failed=true
+            elif [[ -f "$backup/old.$i" ]]; then
                 cp -a --remove-destination -- "$backup/old.$i" "${files[$i]}" || restore_failed=true
                 cmp -s -- "$backup/old.$i" "${files[$i]}" || restore_failed=true
             else
@@ -663,12 +679,16 @@ configure_swap() {
     section_header "6" "Swap 配置"
     local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_line
     local active_swap new_swap="" backup="" old_moved=false new_installed=false
-    local managed_active=false fstab_real fstab_staged="" fstab_before
+    local managed_active=false active_now=false fstab_real fstab_staged="" fstab_before
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
     local -A swap_options=()
     if [[ "$swap_mb" = auto ]]; then
         local mem_mb
-        mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) || return 1
+        if ! mem_mb=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int($2/1024)}' /proc/meminfo) ||
+           [[ ! $mem_mb =~ ^[1-9][0-9]*$ ]]; then
+            result_warn "无法读取有效的系统内存，未修改 Swap"
+            return 1
+        fi
         if (( mem_mb <= 512 )); then swap_mb=512
         elif (( mem_mb <= 1024 )); then swap_mb=1024
         else swap_mb=2048; fi
@@ -683,12 +703,13 @@ configure_swap() {
         if [[ "${swap_line% *}" = "$swap_file" ]]; then managed_active=true; fi
     done <<< "$sizes"
     current_total_mb=$(((total_bytes + 524288) / 1048576))
-    local keep_swap=false
+    local keep_swap=false swap_before="" new_swap_id
     if [[ "$swap_mb" != 0 && "$current_total_mb" -eq "$swap_mb" ]]; then keep_swap=true; fi
     # Partition-only matches need no access to an unrelated /swapfile.
     if [[ "$keep_swap" = false || "$managed_active" = true ]] && [[ -e "$swap_file" || -L "$swap_file" ]]; then
         local swap_type
         if [[ -L "$swap_file" || ! -f "$swap_file" ]] ||
+           ! swap_before=$(stat -c '%d:%i %f:%s:%z' -- "$swap_file") ||
            ! swap_type=$(blkid -p -s TYPE -o value -- "$swap_file" 2>/dev/null) || [[ "$swap_type" != swap ]]; then
             result_warn "拒绝修改未识别的 Swap 普通文件：$swap_file"
             return 1
@@ -721,6 +742,7 @@ configure_swap() {
     while read -r active_swap priority; do
         [[ -n "$active_swap" ]] || continue
         [[ "$priority" =~ ^-?[0-9]+$ ]] || return 1
+        if [[ $active_swap == "$swap_file" ]]; then active_now=true; fi
         options=""
         while read -r entry_source entry_type entry_options; do
             [[ "$entry_source" = "$active_swap" && "$entry_type" = swap ]] || continue
@@ -745,6 +767,7 @@ configure_swap() {
             fi
             [[ "$signal_rc" -eq 0 ]] || return 1
             chmod 600 "$new_swap" && mkswap "$new_swap" >> "$LOG_FILE" 2>&1 || return 1
+            new_swap_id=$(stat -c '%d:%i' -- "$new_swap") || return 1
         fi
         [[ "$signal_rc" -eq 0 ]] || return 1
         backup=$(mktemp -d "${swap_file}.backup.XXXXXX") || return 1
@@ -752,13 +775,23 @@ configure_swap() {
         cp -p -- "$fstab_real" "$backup/fstab" || return 1
         cp -p -- "$backup/fstab" "$fstab_staged" || return 1
         remove_fstab_swap_entries "$backup/fstab" > "$fstab_staged" || return 1
-        [[ "$swap_mb" = 0 ]] || append_swap_fstab_entry "$fstab_staged"
+        if [[ $swap_mb != 0 ]]; then append_swap_fstab_entry "$fstab_staged" || return 1; fi
+        # Reject drift before stopping even the first partition.
+        if [[ $managed_active != "$active_now" || -L $swap_file ]] ||
+           [[ -z $swap_before && ( $active_now == true || -e $swap_file ) ]] ||
+           [[ -n $swap_before && $(stat -c '%d:%i %f:%s:%z' -- "$swap_file") != "$swap_before" ]]; then
+            result_warn "Swap 活动状态或文件已变更，未停用任何 Swap"
+            return 1
+        fi
     }
     rollback_swap() {
         local restore_failed=false swap_file_blocked=false item remaining reverse_snapshot path attempt
         local -A active_names=()
         if [[ "$new_installed" = true ]]; then
-            if ! swapoff "$swap_file" >> "$LOG_FILE" 2>&1; then
+            if [[ $(stat -c '%d:%i' -- "$swap_file") != "$new_swap_id" ]]; then
+                swap_file_blocked=true
+                restore_failed=true
+            elif ! swapoff "$swap_file" >> "$LOG_FILE" 2>&1; then
                 if ! remaining=$(swapon --show=NAME --noheadings --raw) || grep -Fxq "$swap_file" <<< "$remaining"; then
                     result_warn "新 Swap 无法确认关闭，保留活动文件及备份：$backup"
                     swap_file_blocked=true
@@ -766,11 +799,17 @@ configure_swap() {
                 fi
             fi
             if [[ "$swap_file_blocked" = false ]]; then
-                if ! rm -f "$swap_file"; then swap_file_blocked=true; restore_failed=true; fi
+                if [[ $(stat -c '%d:%i' -- "$swap_file") != "$new_swap_id" ]] || ! rm -f "$swap_file"; then
+                    swap_file_blocked=true
+                    restore_failed=true
+                fi
             fi
         fi
         if [[ "$old_moved" = true && "$swap_file_blocked" = false ]]; then
-            if ! mv -f "$backup/swapfile" "$swap_file"; then swap_file_blocked=true; restore_failed=true; fi
+            if ! mv -nT -- "$backup/swapfile" "$swap_file" || [[ -e "$backup/swapfile" ]]; then
+                swap_file_blocked=true
+                restore_failed=true
+            fi
         fi
         if [[ ! -e "$fstab_staged" ]] &&
            ! { cp -p -- "$backup/fstab" "$fstab_staged" && mv -fT -- "$fstab_staged" "$fstab_real"; }; then
@@ -790,7 +829,11 @@ configure_swap() {
                 [[ -n "$item" && -z "${active_names[$item]:-}" ]] || continue
                 printf -v path '%b' "$item"
                 # 冲突路径不能冒充旧 Swap；fstab 和其他旧 Swap 仍独立恢复。
-                [[ "$path" != "$swap_file" || "$swap_file_blocked" = false ]] || continue
+                if [[ $path = "$swap_file" ]] && { [[ $swap_file_blocked = true ]] ||
+                    [[ $(stat -c '%d:%i' -- "$path") != "${swap_before%% *}" ]]; }; then
+                    restore_failed=true
+                    continue
+                fi
                 local -a restore_args=()
                 [[ "$priority" -lt 0 ]] || restore_args+=(--priority "$priority")
                 [[ -z "${swap_options[$item]}" ]] || restore_args+=(--options "${swap_options[$item]}")
@@ -827,20 +870,29 @@ configure_swap() {
             swapoff "$path" >> "$LOG_FILE" 2>&1 || return 1
             [[ "$signal_rc" -eq 0 ]] || return 1
         done <<< "$active_state"
-        if [[ -e "$swap_file" ]]; then
+        # Allocation and swapoff may take time. Never adopt a newly arrived file.
+        local swap_now
+        if [[ -n "$swap_before" ]]; then
+            if ! swap_now=$(stat -c '%d:%i %f:%s:%z' -- "$swap_file") || [[ $swap_now != "$swap_before" ]]; then
+                result_warn "Swap 文件已变更，保留当前路径：$swap_file"
+                return 1
+            fi
             if mv "$swap_file" "$backup/swapfile"; then old_moved=true
             else
                 [[ ! -e "$backup/swapfile" ]] || old_moved=true
                 return 1
             fi
             [[ "$signal_rc" -eq 0 ]] || return 1
+        elif [[ -e "$swap_file" || -L "$swap_file" ]]; then
+            result_warn "Swap 路径已被占用，未覆盖：$swap_file"
+            return 1
         fi
         if [[ "$swap_mb" != 0 ]]; then
-            if mv "$new_swap" "$swap_file"; then new_installed=true
-            else
-                [[ ! -e "$swap_file" ]] || new_installed=true
+            if ! mv -nT -- "$new_swap" "$swap_file" || [[ -e "$new_swap" ]]; then
+                [[ -e "$new_swap" || ! -e "$swap_file" ]] || new_installed=true
                 return 1
             fi
+            new_installed=true
             [[ "$signal_rc" -eq 0 ]] || return 1
             swapon "$swap_file" >> "$LOG_FILE" 2>&1 || return 1
             [[ "$signal_rc" -eq 0 ]] || return 1

@@ -20,6 +20,7 @@ code = re.sub(r'(?<![A-Za-z0-9_$}])/(etc|run|usr|lib)/',
               lambda m: str(root) + '/' + m[1] + '/', code)
 (root / 'isolated-functions.sh').write_text(code)
 PY
+bash -n "$root/isolated-functions.sh"
 # shellcheck disable=SC1091
 source "$root/isolated-functions.sh"
 section_header() { :; }
@@ -106,6 +107,14 @@ sysctl() {
         mock_sysctl "$@" || return 1
         case "${fault:-}" in
             apply|restore-copy|restore-runtime) return 1 ;;
+            post-*)
+                case $fault in
+                    post-edit) printf 'external\n' > "$config" ;;
+                    post-replace) command mv "$config" "$root/published"; command cp "$root/published" "$config" ;;
+                    post-link) command mv "$config" "$root/published"; ln -s "$root/published" "$config" ;;
+                esac
+                command cp "$config" "$root/expected-conflict"
+                return 1 ;;
             mismatch) printf 'reno\n' > "$root/cc" ;;
             readback) touch "$root/applied" ;;
         esac
@@ -233,6 +242,43 @@ if configure_bbr > "$root/output" 2>&1; then exit 1; fi
 [[ ! -e "$root/etc/sysctl.d/99-bbr.conf" ]]
 cmp "$root/original" "$root/etc/sysctl.conf"
 printf 'PASS: failure removes newly created owned file\n'
+for fault in post-edit post-replace post-link; do
+    fixture
+    config="$root/etc/sysctl.d/99-bbr.conf"
+    if [[ $fault == post-edit ]]; then rm -- "$config"; fi
+    if configure_bbr > "$root/output" 2>&1; then exit 1; fi
+    cmp "$root/expected-conflict" "$config" || { printf 'FAIL: rollback clobbered %s\n' "$fault"; exit 1; }
+    if [[ $fault == post-link ]]; then [[ -L $config ]]; fi
+    cmp "$root/original" "$root/etc/sysctl.conf"
+    [[ $(<"$root/cc") == reno && $(<"$root/qdisc") == pfifo_fast ]]
+    grep -q '恢复不完整' "$root/output"
+    grep -Fxq "$config" "$config".backup.*/paths
+    if [[ $fault != post-edit ]]; then cmp "$root/owned" "$config".backup.*/old.0; fi
+    printf 'PASS: rollback preserves %s\n' "$fault"
+done
+for fault in create edit during_filter; do
+    fixture
+    config="$root/etc/sysctl.d/99-bbr.conf"
+    if [[ $fault == create ]]; then rm -- "$config"; fi
+    (
+        mktemp() {
+            if [[ $fault != during_filter && $1 == "$config".XXXXXX ]]; then printf 'external\n' > "$config"; fi
+            command mktemp "$@"
+        }
+        sed() {
+            command sed "$@" || return 1
+            if [[ $fault == during_filter && ! -e $root/edited ]]; then
+                printf 'external\n' > "$config"
+                touch "$root/edited"
+            fi
+        }
+        if configure_bbr > "$root/output" 2>&1; then printf 'FAIL: concurrent %s overwritten\n' "$fault"; exit 1; fi
+        [[ $(<"$config") == external && $(<"$root/cc") == reno ]]
+        cmp "$root/original" "$root/etc/sysctl.conf"
+    )
+    printf 'PASS: concurrent %s preserved\n' "$fault"
+done
+
 fault=''
 fixture
 is_kernel_version_ge() { return 1; }
