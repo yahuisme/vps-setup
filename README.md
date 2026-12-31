@@ -1,6 +1,6 @@
 # VPS 一键初始化设置脚本
 
-版本：`v26.12.29`
+版本：`v26.12.31`
 
 只需转发端口？直接使用 [nftables IPv4 端口转发](#nftables-ipv4-端口转发)，无需初始化 VPS。
 
@@ -24,7 +24,7 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/yahuisme/vps-setup/main
 
 ## nftables IPv4 端口转发
 
-版本：`v26.12.29`
+版本：`v26.12.31`
 
 建议使用 Debian 11+ 或 Ubuntu 22.04 及更新的 LTS 版本。请以 **root** 运行，需 Bash、systemd、`curl`、`nftables`、`iproute2` 和 `flock`。
 

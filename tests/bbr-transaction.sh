@@ -256,13 +256,21 @@ for fault in post-edit post-replace post-link; do
     if [[ $fault != post-edit ]]; then cmp "$root/owned" "$config".backup.*/old.0; fi
     printf 'PASS: rollback preserves %s\n' "$fault"
 done
-for fault in create edit during_filter; do
+for fault in create edit during_filter chmod replace; do
     fixture
     config="$root/etc/sysctl.d/99-bbr.conf"
     if [[ $fault == create ]]; then rm -- "$config"; fi
+    if [[ $fault == chmod ]]; then chmod 644 "$config"; fi
+    if [[ $fault == replace ]]; then ln "$config" "$root/before-replace"; fi
     (
         mktemp() {
-            if [[ $fault != during_filter && $1 == "$config".XXXXXX ]]; then printf 'external\n' > "$config"; fi
+            if [[ $1 == "$config".XXXXXX ]]; then
+                case $fault in
+                    chmod) chmod 600 "$config" ;;
+                    replace) command cp -p "$config" "$root/other"; command mv "$root/other" "$config" ;;
+                    create|edit) printf 'external\n' > "$config" ;;
+                esac
+            fi
             command mktemp "$@"
         }
         sed() {
@@ -273,7 +281,12 @@ for fault in create edit during_filter; do
             fi
         }
         if configure_bbr > "$root/output" 2>&1; then printf 'FAIL: concurrent %s overwritten\n' "$fault"; exit 1; fi
-        [[ $(<"$config") == external && $(<"$root/cc") == reno ]]
+        case $fault in
+            chmod) [[ $(stat -c %a "$config") == 600 ]] ;;
+            replace) [[ ! $config -ef $root/before-replace ]]; cmp "$root/owned" "$config" ;;
+            *) [[ $(<"$config") == external ]] ;;
+        esac
+        [[ $(<"$root/cc") == reno ]]
         cmp "$root/original" "$root/etc/sysctl.conf"
     )
     printf 'PASS: concurrent %s preserved\n' "$fault"

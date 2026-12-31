@@ -27,7 +27,7 @@ if [[ $SAVED = yes ]]; then rows=('192.0.2.10 40001 198.51.100.10 41001 both'); 
 nft() {
     if [[ $1 == -f ]]; then echo load >> calls; return 0; fi
     if [[ "$*" = "-s list table ip $TABLE" ]]; then
-        [[ $TABLE_STATE != unreadable ]] || return 7
+        [[ $TABLE_STATE != unreadable && $TABLE_STATE != missing && $TABLE_STATE != error ]] || return 7
         printf '%s\n' "table ip $TABLE {" '    chain prerouting {' \
             '        type nat hook prerouting priority -100; policy accept;'
         if [[ $TABLE_STATE != empty ]]; then
@@ -97,7 +97,9 @@ class RelayListTests(unittest.TestCase):
     def test_repeat_repairs_only_drift_without_replacing_saved_rules(self):
         functions = '\n'.join(map(extract, ('die', 'rollback', 'apply_rules')))
         for state, forward, expected in (('present', '1', []), ('present', '0', ['enable']),
-                                         ('partial', '0', ['load', 'enable'])):
+                                         ('partial', '0', ['load', 'enable']),
+                                         ('missing', '1', ['nft', 'load']),
+                                         ('unreadable', '0', ['nft']), ('error', '1', ['nft'])):
             with self.subTest(state=state, forward=forward), tempfile.TemporaryDirectory() as tmp:
                 fixture = Path(tmp) / 'repeat.sh'
                 fixture.write_text(FUNCTIONS + '\n' + functions + '\n' + SETUP + r"""
@@ -115,7 +117,36 @@ apply_rules add
                                         timeout=5, env={**os.environ, 'SAVED': 'yes',
                                                         'TABLE_STATE': state, 'FORWARD': forward})
                 self.assertEqual((Path(tmp) / 'calls').read_text().splitlines(), ['sysctl', *expected])
-                self.assertEqual(result.returncode, 0, result)
+                if state in ('unreadable', 'error'):
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertIn('无法查询', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result)
+
+    def test_enable_requires_confirmed_persistent_state(self):
+        for mode in ('enabled', 'disabled', 'partial', 'stale'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / 'unit.sh'
+                fixture.write_text(extract('die') + '\n' + extract('ensure_unit') + r"""
+set -euo pipefail
+stage=$PWD UNIT=mock.service UNIT_PATH=$PWD/$UNIT RULES=$PWD/rules LOCK=$PWD/lock
+systemctl() {
+    case $1 in
+        is-enabled)
+            if [[ $MODE == partial ]]; then echo enabled; return 1; fi
+            if [[ $MODE == enabled || -e enabled ]]; then echo enabled; return; fi
+            echo disabled; return 1 ;;
+        enable) echo enable >> calls; if [[ $MODE == disabled ]]; then touch enabled; fi ;;
+        *) return 99 ;;
+    esac
+}
+ensure_unit
+""")
+                subprocess.run(['bash', '-n', str(fixture)], check=True)
+                result = subprocess.run(['bash', str(fixture)], cwd=tmp, text=True, capture_output=True,
+                                        timeout=5, env={**os.environ, 'MODE': mode})
+                self.assertEqual(result.returncode, int(mode in ('partial', 'stale')), result)
+                self.assertEqual((Path(tmp) / 'calls').exists(), mode in ('disabled', 'stale'))
 
     def test_controls(self):
         self.assertEqual(self.check_list(saved='no'), ('', []))

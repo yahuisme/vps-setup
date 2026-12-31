@@ -324,7 +324,7 @@ if configure_fail2ban; then exit 9; fi
 non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 dpkg() { return 0; }
-systemctl() { if [[ "$1" = show ]]; then printf '123\n'; else [[ "${@: -1}" != *.socket ]]; fi; }
+systemctl() { if [[ ${@: -1} == *.socket ]]; then echo inactive; elif [[ $1 == show ]]; then echo 123; fi; }
 ss() { if [[ -f "$ROOT/etc/ssh/sshd_config.d/99-vps-setup.conf" ]]; then
     sshd -T | awk '$1 == "listenaddress" {print "LISTEN 0 128 " $2 " *:* ino:100"}'
 fi; }
@@ -520,6 +520,22 @@ configure_timezone
 [[ $(< "$ROOT/calls") = 'set-timezone Asia/Hong_Kong' ]]
 ''')
 
+    def test_ssh_unknown_socket_state_stops_before_port_change(self):
+        (self.root / 'etc/ssh/sshd_config').touch()
+        output = self.run_shell(['valid_ssh_port', 'configure_ssh'], r"""
+non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
+systemctl() {
+    if [[ ${@: -1} == ssh.socket ]]; then echo inactive; return 1; fi
+    return 3
+}
+ss() { touch "$ROOT/probed"; }
+sshd() { touch "$ROOT/changed"; return 1; }
+if configure_ssh; then exit 9; fi
+""")
+        self.assertFalse((self.root / 'changed').exists())
+        self.assertFalse((self.root / 'probed').exists())
+        self.assertIn('无法确认', output)
+
     def test_ssh_socket_activation_is_left_untouched(self):
         config = self.root / 'etc/ssh/sshd_config'
         dropin = self.root / 'etc/ssh/sshd_config.d/99-vps-setup.conf'
@@ -532,7 +548,10 @@ non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 dpkg() { return 0; }
 systemctl() {
-    if [[ "$1" = is-active ]]; then [[ "${@: -1}" = "$ACTIVE_SOCKET" ]]; return; fi
+    if [[ "$1" = show ]]; then
+        if [[ ${@: -1} == "$ACTIVE_SOCKET" ]]; then echo active; else echo inactive; fi
+        return
+    fi
     printf 'MUTATION %s\n' "$*" >> "$ROOT/calls"
 }
 ss() { if [[ $(< "$ROOT/etc/ssh/sshd_config.d/99-vps-setup.conf") = 'Port 2222' ]]; then printf 'LISTEN 0 128 0.0.0.0:2222 *:*\n'; fi; }
@@ -558,7 +577,7 @@ systemctl() {
     case "$1" in
         is-active) [[ "${@: -1}" != *.socket ]];;
         cat) return 0;;
-        show) printf '123\n';;
+        show) if [[ ${@: -1} == *.socket ]]; then echo inactive; else echo 123; fi;;
         restart) printf 'restart\n' >> "$ROOT/restarts"
             [[ $(< "$ROOT/etc/ssh/sshd_config.d/99-vps-setup.conf") = *administrator* && "$RECOVERY" = true ]];;
         *) return 99;;
@@ -624,6 +643,7 @@ dpkg() { return 0; }
 sleep() { touch "$ROOT/after-wait"; }
 systemctl() {
     case "$1" in
+        show) if [[ ${@: -1} == *.socket ]]; then echo inactive; else echo 123; fi;;
         cat|restart) return 0;;
         is-active)
             [[ "${@: -1}" != *.socket ]] || return 1
@@ -966,26 +986,61 @@ swapoff() { return 99; }
         self.run_shell(['is_container'], 'systemd-detect-virt() { return 127; }; is_container\n')
 
     def test_time_sync_preserves_existing_provider(self):
-        for provider in ['chrony', 'ntp', 'ntpsec', 'openntpd', 'custom-provider']:
+        for provider in ['chrony', 'chronyd', 'ntp', 'ntpd', 'ntpsec', 'openntpd', 'systemd-timesyncd', 'custom-provider']:
             with self.subTest(provider=provider):
                 (self.root / 'calls').write_text('')
-                output = self.run_shell(['configure_time_sync'], f'''
-systemctl() {{ printf '%s\\n' "$*" >> "$ROOT/calls"; [[ "$*" = 'is-active --quiet {provider}' ]]; }}
-timedatectl() {{ [[ "$1" = status ]] && printf 'NTP service: active\\n'; }}
+                output = self.run_shell(['configure_time_sync'], f'PROVIDER={provider}\n' + r"""
+systemctl() {
+    printf '%s\n' "$*" >> "$ROOT/calls"
+    if [[ ${@: -1} == "$PROVIDER" ]]; then echo active; else echo inactive; fi
+}
+timedatectl() {
+    [[ $PROVIDER == custom-provider ]] || return 1
+    echo yes
+}
 configure_time_sync
-''')
-                self.assertNotIn('systemd-timesyncd', output)
+""")
+                self.assertIn('保持现状', output)
+                if provider != 'custom-provider':
+                    self.assertIn(provider, output)
+                if provider != 'systemd-timesyncd':
+                    self.assertNotIn('systemd-timesyncd', output)
                 calls = (self.root / 'calls').read_text()
                 self.assertNotIn('apt ', calls)
                 self.assertNotIn('unmask', calls)
                 self.assertNotIn('enable', calls)
 
+    def test_time_sync_failed_queries_do_not_switch_provider(self):
+        for failure in ('openntpd', 'timedatectl', 'systemd-timesyncd', 'load'):
+            with self.subTest(failure=failure):
+                (self.root / 'calls').write_text('')
+                output = self.run_shell(['configure_time_sync'], f'FAIL={failure}\n' + r"""
+systemctl() {
+    if [[ ${@: -1} == "$FAIL" ]]; then echo inactive; return 1; fi
+    if [[ $FAIL == load && $2 == --property=LoadState ]]; then echo not-found; return 1; fi
+    case $1 in
+        show) if [[ $2 == --property=ActiveState ]]; then echo inactive; else echo not-found; fi;;
+        *) echo "$*" >> "$ROOT/calls";;
+    esac
+}
+timedatectl() {
+    if [[ $1 == show ]]; then echo no; [[ $FAIL != timedatectl ]]; return; fi
+    echo "$*" >> "$ROOT/calls"
+}
+configure_time_sync
+""")
+                self.assertEqual((self.root / 'calls').read_text(), '')
+                self.assertIn('WARN', output)
+                self.assertNotIn('OK', output)
+
     def test_time_sync_does_not_invent_provider(self):
         output = self.run_shell(['configure_time_sync'], r'''
-systemctl() { [[ "$1" = cat || "$1" = unmask ]]; }
+systemctl() {
+    case $2 in --property=ActiveState) echo inactive;; --property=LoadState) echo loaded;; esac
+}
 timedatectl() {
     if [[ "$1" = set-ntp ]]; then touch "$ROOT/ntp-started";
-    elif [[ -f "$ROOT/ntp-started" ]]; then printf 'NTP service: active\n'; fi
+    elif [[ -f "$ROOT/ntp-started" ]]; then echo yes; else echo no; fi
 }
 configure_time_sync
 ''')
@@ -1186,7 +1241,8 @@ system_update
 systemctl() {
     printf '%s\n' "$*" >> "$ROOT/calls"
     case "$1" in
-        cat|is-active) return 1;;
+        show) if [[ $2 == --property=ActiveState ]]; then echo inactive; else echo not-found; fi;;
+        is-active) return 3;;
         unmask) return 0;;
         enable) [[ "$SUCCESS" = true ]] && touch "$ROOT/ntp-started"; return;;
         *) return 99;;
@@ -1194,7 +1250,7 @@ systemctl() {
 }
 timedatectl() {
     case "$1" in
-        status) [[ ! -f "$ROOT/ntp-started" ]] || printf 'NTP service: active\n';;
+        show) if [[ -f "$ROOT/ntp-started" ]]; then echo yes; else echo no; fi;;
         set-ntp) return 1;;
         *) return 99;;
     esac
@@ -1450,7 +1506,7 @@ configure_dns
 non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 dpkg() { return 0; }
-systemctl() { if [[ "$1" = show ]]; then printf '123\n'; else [[ "${@: -1}" != *.socket ]]; fi; }
+systemctl() { if [[ ${@: -1} == *.socket ]]; then echo inactive; elif [[ $1 == show ]]; then echo 123; fi; }
 ''' + f'''ss() {{ if [[ $(< "$ROOT/etc/ssh/sshd_config.d/99-vps-setup.conf") = 'Port 2222' ]]; then printf 'LISTEN 0 128 {endpoint} *:* ino:100 users:(("sshd",pid=123,fd=3))\\n'; fi; }}
 if configure_ssh; then exit 9; fi
 ''')
@@ -1465,7 +1521,7 @@ non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 dpkg() { return 0; }
 ss() { :; }
-systemctl() { printf '%s\n' "$*" >> "$ROOT/calls"; [[ "${@: -1}" != *.socket ]]; }
+systemctl() { printf '%s\n' "$*" >> "$ROOT/calls"; if [[ ${@: -1} == *.socket ]]; then echo inactive; fi; }
 if configure_ssh; then exit 9; fi
 ''')
         self.assertIn('Port / ListenAddress 冲突', output)
@@ -1482,7 +1538,7 @@ sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 dpkg() { return 0; }
 systemctl() {
     case "$1" in
-        show) printf '123\n';;
+        show) if [[ ${@: -1} == *.socket ]]; then echo inactive; else echo 123; fi;;
         restart) touch "$ROOT/restarted";;
         *) [[ "${@: -1}" != *.socket ]];;
     esac
@@ -1508,7 +1564,7 @@ non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { /usr/sbin/sshd "$@" -f "$ROOT/etc/ssh/sshd_config"; }
 systemctl() {
     case "$1" in
-        show) printf '123\n';;
+        show) if [[ ${@: -1} == *.socket ]]; then echo inactive; else echo 123; fi;;
         restart) touch "$ROOT/restarted";;
         *) [[ "${@: -1}" != *.socket ]];;
     esac

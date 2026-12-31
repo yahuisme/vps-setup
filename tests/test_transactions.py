@@ -352,6 +352,56 @@ configure_swap
         self.assertEqual(boot.stat().st_mode & 0o777, 0o640)
         self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
 
+    def test_swap_rollback_preserves_fstab_changed_after_publish(self):
+        self.state['active'] = [['/dev/mock', -2, '']]
+        fstab = self.root / 'etc/fstab'
+        original = '/dev/mock none swap sw 0 0\n# keep\n'
+        for change in ('edited', 'replaced', 'chmod'):
+            with self.subTest(change=change):
+                fstab.write_text(original)
+                fstab.chmod(0o644)
+                out = self.run_case(reg.SWAP, f'CHANGE={change}\n' + r"""
+SWAP_SIZE_MB=0
+mv() {
+    command mv "$@" || return 1
+    [[ ${@: -1} == "$ROOT/etc/fstab" && ! -e $ROOT/$CHANGE ]] || return 0
+    case $CHANGE in
+        edited) cp -p "$ROOT/etc/fstab" "$ROOT/stamp"
+                printf '# edit\n' > "$ROOT/etc/fstab"; touch -r "$ROOT/stamp" "$ROOT/etc/fstab" ;;
+        replaced) cp -p "$ROOT/etc/fstab" "$ROOT/other"; command mv "$ROOT/other" "$ROOT/etc/fstab" ;;
+        chmod) chmod 600 "$ROOT/etc/fstab" ;;
+    esac
+    ln "$ROOT/etc/fstab" "$ROOT/$CHANGE"
+    kill -TERM "$BASHPID"
+    return 143
+}
+configure_swap
+""")
+                self.assertEqual(out.returncode, 143, out.stdout + out.stderr)
+                self.assertTrue(fstab.samefile(self.root / change))
+                self.assertEqual(fstab.read_text(), '# edit\n' if change == 'edited' else '# keep\n')
+                self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
+                self.assertIn('恢复不完整', out.stdout)
+                backups = list(self.root.glob('swapfile.backup.*/fstab'))
+                self.assertEqual([p.read_text() for p in backups], [original])
+                backups[0].rename(self.root / f'backup-{change}')
+
+    def test_swap_changed_partition_set_stops_before_swapoff(self):
+        self.state['active'] = [['/dev/new', -2, '']]
+        out = self.run_case(reg.SWAP, r"""
+SWAP_SIZE_MB=0
+swapon() {
+    if [[ $1 == --show=NAME,SIZE ]]; then printf '/dev/old 1048576\n'; return; fi
+    python3 "$ROOT/mock.py" swapon "$@"
+}
+configure_swap
+""")
+        calls = (self.root / 'calls').read_text()
+        self.assertIn('--show=NAME,PRIO', calls)
+        self.assertNotIn('swapoff ', calls)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(json.loads((self.root/'state.json').read_text())['active'], self.state['active'])
+
     def test_swap_drift_between_samples_stops_before_any_swapoff(self):
         for change in ('activate', 'deactivate', 'replace'):
             with self.subTest(change=change):
@@ -487,7 +537,7 @@ configure_swap
 non_interactive=true NEW_SSH_PORT=2222 NEW_SSH_PASSWORD=''
 sshd() { touch "$ROOT/checked"; return 1; }
 ss() { :; }
-systemctl() { printf '%s\n' "$*" >> "$ROOT/calls"; return 1; }
+systemctl() { printf '%s\n' "$*" >> "$ROOT/calls"; if [[ ${@: -1} == *.socket ]]; then echo inactive; else return 1; fi; }
 mv() {
     command mv "$@" || return 1
     if [[ "${@: -1}" = "$ROOT/etc/ssh/sshd_config.d/99-vps-setup.conf" ]]; then

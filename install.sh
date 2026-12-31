@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # VPS 通用初始化脚本 (适用于 Debian & Ubuntu LTS)
-# 版本: v26.12.29
+# 版本: v26.12.31
 # ==============================================================================
 set -Eeuo pipefail
 
 # --- 默认配置 ---
 # shellcheck disable=SC2034
-SCRIPT_VERSION="v26.12.29"
+SCRIPT_VERSION="v26.12.31"
 TIMEZONE=""
 SWAP_SIZE_MB="auto"
 INSTALL_PACKAGES=(sudo curl wget ca-certificates iproute2)
@@ -453,32 +453,40 @@ configure_timezone() {
 configure_time_sync() {
     section_header "4" "时间同步配置"
 
-    local provider
-    for provider in chrony chronyd ntp ntpd ntpsec openntpd; do
-        if systemctl is-active --quiet "$provider" 2>/dev/null; then
-            result_ok "已有时间同步服务 $provider 正在运行，保持现状"
-            return 0
-        fi
+    local provider state unknown=false
+    for provider in chrony chronyd ntp ntpd ntpsec openntpd systemd-timesyncd; do
+        state=$(systemctl show --property=ActiveState --value "$provider" 2>>"$LOG_FILE") || state=unknown
+        case "$state" in
+            active|reloading)
+                result_ok "已有时间同步服务 $provider 正在运行，保持现状"
+                return 0 ;;
+            inactive|failed) ;;
+            *) unknown=true ;;
+        esac
     done
-    if LC_ALL=C timedatectl status 2>/dev/null | grep -q 'NTP service: active'; then
+    state=$(timedatectl show --property=NTP --value 2>>"$LOG_FILE") || state=unknown
+    if [[ $state == yes ]]; then
         result_ok "已有时间同步服务正在运行，保持现状"
         return 0
     fi
-
-    if ! command -v timedatectl >/dev/null 2>&1; then
-        log "${YELLOW}  ⚠ 未找到 timedatectl 命令，跳过时间同步配置${NC}"
+    if [[ $unknown == true || $state != no ]] ||
+       ! state=$(systemctl show --property=LoadState --value systemd-timesyncd 2>>"$LOG_FILE"); then
+        result_warn "无法确认时间同步服务状态，跳过时间同步配置"
         return 0
     fi
-
-    if ! systemctl cat systemd-timesyncd >/dev/null 2>&1; then
-        step_info "安装 systemd-timesyncd..."
-        apt_install systemd-timesyncd || true
-    fi
+    case "$state" in
+        not-found)
+            step_info "安装 systemd-timesyncd..."
+            apt_install systemd-timesyncd || { result_warn "时间同步服务安装失败，跳过配置"; return 0; } ;;
+        loaded|masked) ;;
+        *) result_warn "无法确认 systemd-timesyncd 状态，跳过时间同步配置"; return 0 ;;
+    esac
 
     systemctl unmask systemd-timesyncd >> "$LOG_FILE" 2>&1 || true
     timedatectl set-ntp true >> "$LOG_FILE" 2>&1 || systemctl enable --now systemd-timesyncd >> "$LOG_FILE" 2>&1 || true
 
-    if LC_ALL=C timedatectl status 2>/dev/null | grep -q 'NTP service: active' || systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+    if { state=$(timedatectl show --property=NTP --value 2>>"$LOG_FILE") && [[ $state == yes ]]; } ||
+       systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
         result_ok "时间同步服务已启用"
     else
         result_warn "时间同步服务未确认激活，建议后续检查"
@@ -504,7 +512,7 @@ configure_bbr() {
     section_header "5" "BBR 配置"
     local config_file="/etc/sysctl.d/99-bbr.conf" target=cubic backup config_target
     local file resolved dir key value keys="" i tmp="" runtime_started=false retain_backup=false
-    local -a files=() changed=() runtime=() published=()
+    local -a files=() changed=() runtime=() published=() before=()
     local -A seen=()
     if [[ "$ENABLE_BBR" = true ]]; then
         is_kernel_version_ge "4.9" || { result_warn "内核需要 4.9+，未修改 BBR"; return 1; }
@@ -564,6 +572,7 @@ configure_bbr() {
             fi
             if [[ -f "$resolved" ]]; then
                 # Generate and validate against the same snapshot, even if filtering races an edit.
+                before[i]=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$resolved") || return 1
                 cp -a -- "$resolved" "$backup/old.$i" || return 1
                 local mode=comment
                 if [[ "$resolved" = "$config_target" ]]; then mode=replace; fi
@@ -598,7 +607,10 @@ configure_bbr() {
             # Only roll back a completed rename, including one interrupted after publication.
             local replace=-nT
             if [[ -f "$backup/old.$i" ]]; then
-                [[ -f $file && ! -L $file ]] && cmp -s -- "$backup/old.$i" "$file" || return 1
+                local now
+                now=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$file") || return 1
+                [[ $now == "${before[i]}" && -f $file && ! -L $file ]] &&
+                    cmp -s -- "$backup/old.$i" "$file" || return 1
                 replace=-fT
             fi
             if ! mv "$replace" -- "$tmp" "$file" || [[ -e $tmp ]]; then
@@ -677,11 +689,12 @@ remove_fstab_swap_entries() {
 
 configure_swap() {
     section_header "6" "Swap 配置"
-    local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_line
+    local swap_file="/swapfile" swap_mb="$SWAP_SIZE_MB" total_bytes=0 current_total_mb size_bytes swap_name
     local active_swap new_swap="" backup="" old_moved=false new_installed=false
-    local managed_active=false active_now=false fstab_real fstab_staged="" fstab_before
+    local managed_active=false fstab_real fstab_staged="" fstab_before fstab_expected
     local priority options entry_source entry_type entry_options option active_state fstab_entries find_rc=0
     local -A swap_options=()
+    local -A sampled=()
     if [[ "$swap_mb" = auto ]]; then
         local mem_mb
         if ! mem_mb=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int($2/1024)}' /proc/meminfo) ||
@@ -695,12 +708,12 @@ configure_swap() {
     fi
     local sizes
     sizes=$(swapon --show=NAME,SIZE --bytes --noheadings --raw) || return 1
-    while IFS= read -r swap_line; do
-        [[ -n "$swap_line" ]] || continue
-        size_bytes=${swap_line##* }
+    while read -r swap_name size_bytes; do
+        [[ -n $swap_name ]] || continue
+        sampled["$swap_name"]=1
         [[ "$size_bytes" =~ ^[0-9]+$ ]] || return 1
         total_bytes=$((total_bytes + 10#$size_bytes))
-        if [[ "${swap_line% *}" = "$swap_file" ]]; then managed_active=true; fi
+        if [[ $swap_name == "$swap_file" ]]; then managed_active=true; fi
     done <<< "$sizes"
     current_total_mb=$(((total_bytes + 524288) / 1048576))
     local keep_swap=false swap_before="" new_swap_id
@@ -742,7 +755,10 @@ configure_swap() {
     while read -r active_swap priority; do
         [[ -n "$active_swap" ]] || continue
         [[ "$priority" =~ ^-?[0-9]+$ ]] || return 1
-        if [[ $active_swap == "$swap_file" ]]; then active_now=true; fi
+        if [[ ! ${sampled["$active_swap"]+yes} ]]; then
+            result_warn "Swap 活动列表已变更，未停用任何 Swap"
+            return 1
+        fi
         options=""
         while read -r entry_source entry_type entry_options; do
             [[ "$entry_source" = "$active_swap" && "$entry_type" = swap ]] || continue
@@ -756,6 +772,10 @@ configure_swap() {
     done <<< "$active_state"
     # Linux cannot assign negative priorities: stop lowest first, restore in reverse.
     active_state=$(LC_ALL=C sort -k2,2n <<< "$active_state") || return 1
+    # Rename changes ctime. Pin the staged inode, metadata and independent bytes.
+    swap_fstab_stamp() {
+        [[ -f $1 && ! -L $1 ]] && stat -c '%d:%i:%f:%u:%g:%y' -- "$1" && sha256sum < "$1"
+    }
     # Cover allocation too: cancellation must not leave a large file or retry with dd.
     swap_prepare() {
         if [[ "$swap_mb" != 0 ]]; then
@@ -776,9 +796,10 @@ configure_swap() {
         cp -p -- "$backup/fstab" "$fstab_staged" || return 1
         remove_fstab_swap_entries "$backup/fstab" > "$fstab_staged" || return 1
         if [[ $swap_mb != 0 ]]; then append_swap_fstab_entry "$fstab_staged" || return 1; fi
+        fstab_expected=$(swap_fstab_stamp "$fstab_staged") || return 1
         # Reject drift before stopping even the first partition.
-        if [[ $managed_active != "$active_now" || -L $swap_file ]] ||
-           [[ -z $swap_before && ( $active_now == true || -e $swap_file ) ]] ||
+        if [[ ${#sampled[@]} -ne ${#swap_options[@]} || -L $swap_file ]] ||
+           [[ -z $swap_before && ( $managed_active == true || -e $swap_file ) ]] ||
            [[ -n $swap_before && $(stat -c '%d:%i %f:%s:%z' -- "$swap_file") != "$swap_before" ]]; then
             result_warn "Swap 活动状态或文件已变更，未停用任何 Swap"
             return 1
@@ -811,8 +832,12 @@ configure_swap() {
                 restore_failed=true
             fi
         fi
+        local current
         if [[ ! -e "$fstab_staged" ]] &&
-           ! { cp -p -- "$backup/fstab" "$fstab_staged" && mv -fT -- "$fstab_staged" "$fstab_real"; }; then
+           ! { cp -p -- "$backup/fstab" "$fstab_staged" &&
+               current=$(realpath -e -- /etc/fstab) && [[ $current == "$fstab_real" ]] &&
+               current=$(swap_fstab_stamp "$fstab_real") && [[ $current == "$fstab_expected" ]] &&
+               mv -fT -- "$fstab_staged" "$fstab_real"; }; then
             restore_failed=true
         fi
         # A failed swapoff may have completed. Retry readback, not activation.
@@ -1206,12 +1231,14 @@ configure_ssh() {
     fi
 
     if [[ -n "$NEW_SSH_PORT" ]]; then
-        local socket_unit
+        local socket_unit socket_state
         for socket_unit in ssh.socket sshd.socket; do
-            if systemctl is-active --quiet "$socket_unit"; then
-                result_warn "检测到活动的 $socket_unit；端口由 socket 管理，未修改 SSH，请先自行配置 socket 监听端口"
-                return 1
-            fi
+            socket_state=$(systemctl show --property=ActiveState --value "$socket_unit" 2>>"$LOG_FILE") || socket_state=unknown
+            case "$socket_state" in
+                inactive|failed) ;;
+                active) result_warn "检测到活动的 $socket_unit；端口由 socket 管理，未修改 SSH，请先自行配置 socket 监听端口"; return 1 ;;
+                *) result_warn "无法确认 $socket_unit 状态，未修改 SSH"; return 1 ;;
+            esac
         done
     fi
     if [[ -n "$NEW_SSH_PORT" || -n "$NEW_SSH_PASSWORD" ]] && ! command -v sshd >/dev/null 2>&1; then

@@ -121,7 +121,7 @@ def fixture(tmp):
         printf '%s\\n' "$*" >> "$TEST_ROOT/service.log"
         case "$*" in
             'is-enabled vps-setup-nft-forward.service')
-                [[ -e $TEST_ROOT/enabled ]] && printf 'enabled\\n' ;;
+                if [[ -e $TEST_ROOT/enabled ]]; then echo enabled; else echo disabled; return 1; fi ;;
             'enable vps-setup-nft-forward.service') touch "$TEST_ROOT/enabled" ;;
             *) return 99 ;;
         esac

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # IPv4 port forwarding for Debian / Ubuntu with systemd.
-# 版本: v26.12.29
+# 版本: v26.12.31
 set -euo pipefail
 umask 077
 export LC_ALL=C
 
-SCRIPT_VERSION="v26.12.29"
+SCRIPT_VERSION="v26.12.31"
 RULES=/etc/vps-setup-nft-forward.nft
 UNIT=vps-setup-nft-forward.service
 UNIT_PATH=/etc/systemd/system/$UNIT
@@ -203,8 +203,15 @@ ensure_unit() {
         chmod 644 "$stage/unit" || die '无法设置 systemd 单元权限。'
         ln -T -- "$stage/unit" "$UNIT_PATH" || die "无法创建 $UNIT_PATH。"
     fi
-    if [[ $(systemctl is-enabled "$UNIT" 2>/dev/null) != enabled ]]; then
-        systemctl enable "$UNIT" || die '无法启用开机加载；本次未应用规则。'
+    local state rc=0
+    state=$(systemctl is-enabled "$UNIT" 2>/dev/null) || rc=$?
+    case "$rc:$state" in
+        0:enabled) return 0 ;;
+        1:disabled|0:enabled-runtime) ;;
+        *) die '无法确认开机加载状态；本次未应用规则。' ;;
+    esac
+    if ! systemctl enable "$UNIT" || ! state=$(systemctl is-enabled "$UNIT") || [[ $state != enabled ]]; then
+        die '无法启用开机加载；本次未应用规则。'
     fi
 }
 
@@ -233,7 +240,15 @@ apply_rules() (
     fi
     if (( unchanged )); then
         # Repair only runtime drift; a switch-only repair preserves counters.
-        if table_matches 2>/dev/null; then input=''; fi
+        if table_matches 2>/dev/null; then
+            input=''
+        elif [[ $? == 2 ]]; then
+            # A failed dump can mean a missing table or an unreadable live one.
+            local tables
+            if ! tables=$(nft list tables) || has_table "$tables"; then
+                die '无法查询内核转发规则；本次未重新加载规则。'
+            fi
+        fi
     elif [[ -e $RULES ]]; then
         ln -T -- "$RULES" "$stage/previous" || die '无法备份原规则。'
         if (( ${#rows[@]} )); then
